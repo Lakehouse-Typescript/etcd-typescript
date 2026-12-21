@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.etcd/
+*.snap
+*.key
+peer.secret
+.env
