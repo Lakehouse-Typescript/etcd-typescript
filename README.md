@@ -2,6 +2,14 @@
 
 A TypeScript etcd client and clustered server for Node.js, targeting etcd v3.7.0. The client uses native gRPC. The server uses etcd's Raft transport, WAL and backend formats for interoperability with upstream members and tools.
 
+## Install
+
+~~~sh
+npm install etcd-typescript
+~~~
+
+The client works on its own. The server also uses a native file lock, built during installation when Python and a C compiler are available. Run `npm rebuild etcd-typescript` after installing those tools to retry. In a source checkout, use `npm run build:native` to require a successful build.
+
 ## Build
 
 Requires Node.js 22.15 or later, Python, and a C compiler for the native file lock.
