@@ -33,7 +33,7 @@
     }
   },
   "bin": {
-    "etcd-ts": "./bin/etcd-ts.js"
+    "etcd-ts": "bin/etcd-ts.js"
   },
   "scripts": {
     "build": "node scripts/compile-proto.mjs && tsc -p tsconfig.json",
