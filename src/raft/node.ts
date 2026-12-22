@@ -1097,7 +1097,7 @@ export class Raft {
           this.log("raft.snapshot_sent", { index: snapshot.index, memberId: member.id,
             "snapshot-index": snapshot.index, "remote-peer-id": BigInt(member.id).toString(16) });
           this.recordAck(member);
-          this.matched.set(member.id, snapshot.index);
+          // The next append confirms the log position before it counts toward quorum.
           this.next.set(member.id, snapshot.index + 1);
           continue;
         }

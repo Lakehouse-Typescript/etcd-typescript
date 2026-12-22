@@ -372,10 +372,8 @@ export class EtcdPeerTransport implements PeerTransport {
     const encoded = encodeRaftMessage(message), size = Buffer.alloc(8);
     size.writeBigUInt64BE(BigInt(encoded.length));
     const data = Buffer.concat([size, encoded, exportEtcdSnapshot(snapshot)]);
-    const response = await this.exchange(`snap:${member.id}`, message, (r) => r.term > request.term ||
-      r.term === request.term && !r.reject && r.index >= snapshot.index,
-    () => this.postData(member.id, "/raft/snapshot", data, "application/octet-stream"), 60_000);
-    return { term: response.term, index: response.index };
+    await this.postData(member.id, "/raft/snapshot", data, "application/octet-stream");
+    return { term: request.term, index: snapshot.index };
   }
   async timeoutNow(member: Member, term: number, leaderId: string): Promise<void> {
     await this.post(member.id, raftMessage({ type: M.TimeoutNow, to: member.id, from: leaderId, term }));
@@ -473,7 +471,6 @@ export class EtcdPeerTransport implements PeerTransport {
       }
       case M.AppResp:
         this.settle(`app:${message.from}`, message);
-        this.settle(`snap:${message.from}`, message);
         break;
       case M.Heartbeat: {
         const term = this.raft.receiveHeartbeat(message.term, message.from, message.commit);

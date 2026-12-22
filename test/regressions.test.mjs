@@ -14,6 +14,8 @@ import { nativeBindings } from "../dist/core/native.js";
 import { MvccStore, validateTxn } from "../dist/core/mvcc.js";
 import { EtcdState } from "../dist/core/state.js";
 import { decodeInternalRequest, encodeInternalRequest } from "../dist/raft/requests.js";
+import { EtcdPeerTransport } from "../dist/raft/etcd-peer.js";
+import { Raft } from "../dist/raft/node.js";
 import { EtcdWal } from "../dist/storage/wal.js";
 import { identityFor } from "../dist/server/config.js";
 import { createEtcdServer } from "../dist/server/index.js";
@@ -22,6 +24,52 @@ import { services } from "../dist/protocol/schema.js";
 import { native, ports, url } from "./support.mjs";
 
 const b = (value) => Buffer.from(value);
+
+test("snapshot delivery continues without a separate Raft response", async () => {
+  const member = { id: "2", name: "n2", peerUrls: ["http://127.0.0.1:2380"], clientUrls: [], learner: false };
+  const snapshot = { index: 10, term: 1, configuration: { members: [member] }, state: new EtcdState().snapshot() };
+  const peer = new EtcdPeerTransport("1", "1", new URL("http://127.0.0.1:2381"));
+  let sent = false;
+  peer.postData = async (id, path, data, contentType) => {
+    assert.equal(id, member.id);
+    assert.equal(path, "/raft/snapshot");
+    assert.equal(contentType, "application/octet-stream");
+    assert.ok(data.length > 8);
+    sent = true;
+  };
+  try {
+    assert.deepEqual(await peer.snapshot(member, { term: 2, leaderId: "1", snapshot }), { term: 2, index: 10 });
+    assert.equal(sent, true);
+  } finally { peer.close(); }
+});
+
+test("a delivered snapshot counts toward quorum only after an append acknowledgment", { timeout: 2000 }, async () => {
+  const member = { id: "2", name: "n2", peerUrls: ["http://127.0.0.1:2380"], clientUrls: [], learner: false };
+  let appendStarted, finishAppend;
+  const started = new Promise((resolve) => { appendStarted = resolve; });
+  const gate = new Promise((resolve) => { finishAppend = resolve; });
+  const raft = Object.assign(Object.create(Raft.prototype), {
+    id: "1", role: "leader", config: { members: [member] }, hard: { term: 2, commitIndex: 10 },
+    snap: { index: 10, term: 1 }, logBase: 10, logBaseTerm: 1, entries: [{ index: 11, term: 2 }],
+    next: new Map([["2", 2]]), matched: new Map([["2", 2]]), replicating: new Set(),
+    log() {}, recordAck() {}, advanceCommit() {},
+    options: { transport: {
+      async snapshot() { return { term: 2, index: 10 }; },
+      async append(_member, request) {
+        appendStarted();
+        assert.equal(request.previousIndex, 10);
+        await gate;
+        return { term: 2, success: true, nextIndex: 12 };
+      },
+    } },
+  });
+  const replication = raft.replicate(member);
+  await started;
+  assert.equal(raft.matched.get(member.id), 2);
+  finishAppend();
+  await replication;
+  assert.equal(raft.matched.get(member.id), 11);
+});
 
 test("committed lease expiry agrees across clocks and wire formats", () => {
   const removed = [[], []];

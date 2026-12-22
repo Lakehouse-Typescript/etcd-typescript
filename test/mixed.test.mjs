@@ -62,48 +62,6 @@ async function mixed(goCount, tsCount, action, snapshotCatchupEntries = 5000, ts
           if (process.env.ETCD_TEST_TRACE) logs[i] = (logs[i] ?? "") + event + " " + JSON.stringify(fields) + "\n";
         } });
       servers[i - goCount] = server;
-      if (process.env.ETCD_PEER_DIAGNOSTICS) {
-        const peer = server.peers[0].transport;
-        const record = (event, fields = {}) => events.push({ diagnostic: true, at: Date.now(), i, event, ...fields });
-        for (const name of ["append", "snapshot"]) {
-          const original = peer[name].bind(peer);
-          peer[name] = async (member, request) => {
-            record(name + ".start", { member: member.id, previous: request.previousIndex, index: request.snapshot?.index,
-              entries: request.entries?.length });
-            try { const result = await original(member, request); record(name + ".done", { member: member.id, result }); return result; }
-            catch (error) { record(name + ".error", { member: member.id, error: error.message }); throw error; }
-          };
-        }
-        const post = peer.postData.bind(peer);
-        peer.postData = async (id, path, ...args) => {
-          try { const result = await post(id, path, ...args); if (path === "/raft/snapshot") record("post.done", { member: id }); return result; }
-          catch (error) { if (path === "/raft/snapshot") record("post.error", { member: id, error: error.message }); throw error; }
-        };
-        const receive = peer.receive.bind(peer);
-        peer.receive = (message, ...args) => {
-          record("receive", { type: message.type, from: message.from, term: message.term, index: message.index,
-            reject: message.reject, hint: message.rejectHint });
-          return receive(message, ...args);
-        };
-        const open = peer.openReader.bind(peer);
-        peer.openReader = (member) => {
-          const before = peer.readers.get(member.id);
-          const result = open(member), reader = peer.readers.get(member.id);
-          if (reader && reader !== before) {
-            record("reader.open", { member: member.id });
-            reader.request.on("response", (response) => record("reader.response", { member: member.id, status: response.statusCode }));
-            reader.request.on("error", (error) => record("reader.error", { member: member.id, error: error.message }));
-            reader.request.on("close", () => record("reader.close", { member: member.id }));
-          }
-          return result;
-        };
-        const attach = peer.attachStream.bind(peer);
-        peer.attachStream = (id, response, app) => {
-          record("stream.attach", { member: id, app });
-          response.once("close", () => record("stream.close", { member: id, app }));
-          return attach(id, response, app);
-        };
-      }
       await server.start();
   };
   const stopGo = async (i) => {
@@ -121,7 +79,6 @@ async function mixed(goCount, tsCount, action, snapshotCatchupEntries = 5000, ts
     await retry(async () => { await Promise.all(clients.map((c) => c.get("/__ready"))); }, 20000);
     return await action({ clients, servers, processes, endpoints, peers, directory, events, startGo, startTs, stopGo });
   } catch (error) {
-    if (process.env.ETCD_PEER_DIAGNOSTICS) await writeFile("/tmp/etcd-peer-diagnostics.json", JSON.stringify({ error: error.stack, events }));
     const snapshots = events.filter((e) => e.event.startsWith("raft.snapshot")).slice(-12);
     const peerErrors = events.filter((e) => e.event === "raft.peer_unavailable").slice(-8);
     throw new Error("Mixed cluster failed. " + JSON.stringify({
