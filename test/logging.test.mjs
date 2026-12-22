@@ -5,6 +5,19 @@ import { join } from "node:path";
 import test from "node:test";
 import { serverLogger } from "../dist/server/logging.js";
 
+test("snapshot logs describe completed disk writes and transfers", () => {
+  const directory = mkdtempSync(join(tmpdir(), "etcd-snapshot-log-")), output = join(directory, "server.log");
+  try {
+    const log = serverLogger({ outputs: [output] });
+    log("raft.snapshot_saved", { "snapshot-index": 12 });
+    log("raft.snapshot_sent", { "snapshot-index": 12, "remote-peer-id": "ab" });
+    const events = readFileSync(output, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events.map(({ level, msg }) => [level, msg]), [
+      ["info", "saved snapshot to disk"], ["info", "sent database snapshot"],
+    ]);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("server logging honors levels, formats and file outputs", () => {
   const directory = mkdtempSync(join(tmpdir(), "etcd-logging-")), output = join(directory, "server.log");
   try {

@@ -6,7 +6,7 @@ import * as https from "node:https";
 import { checkServerIdentity, type TLSSocket, type TlsOptions } from "node:tls";
 import { EtcdError, RpcCode } from "../core/errors.js";
 import { trackConnections } from "../core/listener.js";
-import { acceptPeerCertificate, peerTlsReporter } from "./peer-tls.js";
+import { acceptPeerCertificate, PeerHttpsAgent, peerIdentityError, peerTlsReporter, verifyPeerClient } from "./peer-tls.js";
 import { decodeMessage, encodeMessage } from "../protocol/schema.js";
 import { encodeBytes, readFields, wireBytes } from "../protocol/wire.js";
 import { exportEtcdSnapshot } from "../storage/export.js";
@@ -18,7 +18,7 @@ import type { Raft } from "./node.js";
 import { listenPeer, peerGet, peerOrigin, peerRequest, peerRequestTls, peerSecure, peerUrl, type PeerTls } from "./peer.js";
 import type { AppendRequest, AppendResponse, HeartbeatRequest, Member, Operation, PeerHash, PeerTransport, ProposalResult, SnapshotRequest,
   SnapshotResponse, VoteRequest, VoteResponse } from "./types.js";
-import { endPeer, peerTimeout, writePeer } from "./peer-io.js";
+import { endPeer, peerTimeout, readPeerFrames, writePeer } from "./peer-io.js";
 
 const LIMIT = 512 * 1024 * 1024;
 const hex = (id: string): string => BigInt(id).toString(16);
@@ -54,32 +54,38 @@ export class EtcdPeerTransport implements PeerTransport {
   private readonly exchanges = new Map<string, Exchange>();
   private readonly remotes = new Map<string, string[]>();
   private readonly streams = new Map<string, http.ServerResponse>();
+  private readonly readers = new Map<string, { request: http.ClientRequest; urls: string }>();
+  private readonly readerOffsets = new Map<string, number>();
+  private stopped = false;
   private readonly localUrls: string[];
   private readonly readTimeout: number;
   private readonly writeTimeout: number;
   private readonly reportTlsError: ReturnType<typeof peerTlsReporter>;
+  private readonly tlsAgent?: PeerHttpsAgent;
   private promoteHandler?: (id: string, token?: string) => Promise<void>;
   constructor(private readonly clusterId: string, private readonly id: string, listen: URL,
     private readonly tls?: PeerTls, private readonly timeout = 3000, private readonly clientTls?: ClientTls,
     private readonly localAddress?: string, timeouts?: { readMs?: number; writeMs?: number },
-    log?: (event: string, fields: Record<string, unknown>) => void) {
+    private readonly log?: (event: string, fields: Record<string, unknown>) => void) {
     this.localUrls = [peerOrigin(listen)];
     this.readTimeout = peerTimeout(timeouts?.readMs);
     this.writeTimeout = peerTimeout(timeouts?.writeMs);
     this.reportTlsError = peerTlsReporter(log);
+    if (!this.tls?.auto && (this.clientTls?.rootCertificates ?? this.tls?.ca)) this.tlsAgent = new PeerHttpsAgent({ keepAlive: true });
   }
 
-  private get outgoingTls(): https.RequestOptions {
+  private outgoingTls(url: URL): https.RequestOptions {
     const options = peerRequestTls(this.tls, this.clientTls);
     if (this.tls || this.clientTls) {
       const check = options.checkServerIdentity ?? checkServerIdentity;
       options.checkServerIdentity = (host, certificate) => {
         const error = check(host, certificate);
-        if (error) this.reportTlsError(error, host);
+        if (error) this.reportTlsError(peerIdentityError(error, host, certificate), host);
         return error;
       };
     }
-    return { ...options, ...(this.localAddress ? { localAddress: this.localAddress } : {}) };
+    return { ...options, ...(this.tlsAgent && peerSecure(url) ? { agent: this.tlsAgent } : {}),
+      ...(this.localAddress ? { localAddress: this.localAddress } : {}) };
   }
 
   attach(raft: Raft): void { this.raft = raft; }
@@ -89,14 +95,44 @@ export class EtcdPeerTransport implements PeerTransport {
     await this.promoteHandler(id, token);
   }
   localId(): string { return this.id; }
+  private openReader(member: Member): void {
+    if (this.stopped || !member.peerUrls.length) return;
+    const urls = member.peerUrls.join("\n"), existing = this.readers.get(member.id);
+    if (existing?.urls === urls) return;
+    existing?.request.destroy();
+    const offset = this.readerOffsets.get(member.id) ?? 0;
+    this.readerOffsets.set(member.id, (offset + 1) % member.peerUrls.length);
+    const url = peerUrl(member.peerUrls[offset % member.peerUrls.length]!);
+    if (peerSecure(url) && !this.tls) return;
+    const request = peerGet(url, { ...this.outgoingTls(url), path: "/raft/stream/message/" + hex(this.id),
+      headers: { ...this.headers(), "x-raft-to": hex(member.id) } }, (response) => {
+      if (response.statusCode !== 200 || response.headers["x-etcd-cluster-id"] !== hex(this.clusterId)) {
+        response.destroy(); return;
+      }
+      void readPeerFrames(response, (data) => {
+        if (this.stopped || this.member(member.id)?.peerUrls.join("\n") !== urls) { request.destroy(); return; }
+        const message = decodeRaftMessage(data);
+        if (message.type === M.Heartbeat && message.from === "0" && message.to === "0") return;
+        this.receive(message, member.id, member.peerUrls);
+      }).catch((error: Error) => {
+        this.log?.("peer.stream_unavailable", { memberId: member.id, error: error.message });
+        response.destroy();
+      });
+    });
+    this.readers.set(member.id, { request, urls });
+    request.setTimeout(this.readTimeout, () => request.destroy(new Error("Raft stream timed out")));
+    request.on("error", () => {});
+    request.once("close", () => { if (this.readers.get(member.id)?.request === request) this.readers.delete(member.id); });
+  }
   async probe(member: Member, signal: AbortSignal): Promise<void> {
+    this.openReader(member);
     for (const address of member.peerUrls) {
       try {
         const url = peerUrl(address);
         if (peerSecure(url) && !this.tls) throw new Error("Peer TLS credentials are required");
         await new Promise<void>((resolve, reject) => {
           const request = peerGet(url, {
-            ...this.outgoingTls, path: "/raft/probing", signal,
+            ...this.outgoingTls(url), path: "/raft/probing", signal,
           }, (response) => {
             response.resume();
             response.once("error", reject);
@@ -131,7 +167,7 @@ export class EtcdPeerTransport implements PeerTransport {
         return await new Promise<PeerHash>((resolve, reject) => {
           const data = Buffer.from(`{"revision":${revision}}`);
           const request = peerRequest(url, {
-            ...this.outgoingTls, method: "GET", path: "/members/hashkv", headers: {
+            ...this.outgoingTls(url), method: "GET", path: "/members/hashkv", headers: {
               "content-type": "application/json", "content-length": data.length, "x-etcd-cluster-id": hex(this.clusterId),
             },
           }, (response) => {
@@ -158,7 +194,7 @@ export class EtcdPeerTransport implements PeerTransport {
         const url = peerUrl(address);
         if (peerSecure(url) && !this.tls) throw new Error("Peer TLS credentials are required");
         const version = await new Promise<string>((resolve, reject) => {
-          const request = peerGet(url, { ...this.outgoingTls, path: "/version" }, (response) => {
+          const request = peerGet(url, { ...this.outgoingTls(url), path: "/version" }, (response) => {
             if (response.statusCode !== 200) { response.resume(); reject(new Error("Peer version unavailable")); return; }
             void body(response).then((data) => {
               const result = JSON.parse(data.toString()) as { etcdserver?: string };
@@ -183,7 +219,7 @@ export class EtcdPeerTransport implements PeerTransport {
         if (peerSecure(url) && !this.tls) throw new Error("Peer TLS credentials are required");
         return await new Promise((resolve, reject) => {
           const request = peerRequest(url, {
-            ...this.outgoingTls, method: "POST", path, headers: { "content-type": "application/protobuf", "content-length": data.length },
+            ...this.outgoingTls(url), method: "POST", path, headers: { "content-type": "application/protobuf", "content-length": data.length },
           }, (response) => {
             void body(response).then((bytes) => resolve({ status: response.statusCode ?? 500, data: bytes }), reject);
           });
@@ -262,7 +298,7 @@ export class EtcdPeerTransport implements PeerTransport {
         if (peerSecure(url) && !this.tls) throw new Error("Peer TLS credentials are required");
         await new Promise<void>((resolve, reject) => {
           const request = peerRequest(url, {
-            ...this.outgoingTls, method: "POST", path, headers: { ...this.headers(), "content-type": contentType, "content-length": data.length },
+            ...this.outgoingTls(url), method: "POST", path, headers: { ...this.headers(), "content-type": contentType, "content-length": data.length },
           }, (response) => {
             response.resume();
             response.once("end", () => response.statusCode === 204 ? resolve() : reject(new Error("Raft peer returned " + response.statusCode)));
@@ -273,7 +309,10 @@ export class EtcdPeerTransport implements PeerTransport {
           endPeer(request, data, this.writeTimeout);
         });
         return;
-      } catch { /* Try the next advertised peer URL. */ }
+      } catch (error) {
+        this.log?.("peer.request_unavailable", { memberId: id, address, path,
+          error: error instanceof Error ? error.message : String(error) });
+      }
     }
     throw new EtcdError(RpcCode.Unavailable, "etcdserver: peer unavailable");
   }
@@ -375,7 +414,7 @@ export class EtcdPeerTransport implements PeerTransport {
       const address = peerUrl(member.peerUrls[0]!);
       await new Promise<void>((resolve, reject) => {
         const request = peerRequest(address, {
-          ...this.outgoingTls, method: "POST", path: "/members/promote/" + id,
+          ...this.outgoingTls(address), method: "POST", path: "/members/promote/" + id,
           headers: operation.token ? { authorization: operation.token } : {},
         }, (response) => {
           void body(response).then((bytes) => {
@@ -473,6 +512,11 @@ export class EtcdPeerTransport implements PeerTransport {
     }
   }
   close(): void {
+    this.stopped = true;
+    for (const reader of this.readers.values()) reader.request.destroy();
+    this.readers.clear();
+    this.readerOffsets.clear();
+    this.tlsAgent?.destroy();
     for (const key of [...this.exchanges.keys()]) this.fail(key, new Error("Raft peer transport closed"));
     for (const stream of this.streams.values()) stream.destroy();
     this.streams.clear();
@@ -491,13 +535,19 @@ export class EtcdPeerListener {
         response.end();
       });
     };
-    const options: TlsOptions = { ...tls, requestCert: !tls?.auto && Boolean(tls?.ca || tls?.clientCertAuth), rejectUnauthorized: true };
+    const options: TlsOptions = { ...tls, requestCert: !tls?.auto && Boolean(tls?.ca || tls?.clientCertAuth),
+      rejectUnauthorized: !tls?.ca || Boolean(tls.auto) };
     this.server = peerSecure(url) ? https.createServer(options, handler) : http.createServer(handler);
     this.destroyConnections = trackConnections(this.server);
     if (peerSecure(url) && tls) {
       const report = peerTlsReporter(log);
-      (this.server as https.Server).prependListener("secureConnection", (socket: TLSSocket) =>
-        acceptPeerCertificate(socket, tls, (error) => report(error, socket.remoteAddress)));
+      (this.server as https.Server).prependListener("secureConnection", (socket: TLSSocket) => {
+        if (tls.ca && !tls.auto) {
+          const error = verifyPeerClient(socket, tls.ca);
+          if (error) { report(error, socket.remoteAddress); socket.destroy(); return; }
+        }
+        acceptPeerCertificate(socket, tls, (error) => report(error, socket.remoteAddress));
+      });
       (this.server as https.Server).on("tlsClientError", (error, socket) => report(error, socket.remoteAddress));
     }
     this.server.requestTimeout = 0;

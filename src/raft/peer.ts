@@ -29,8 +29,7 @@ export function peerRequestTls(server?: PeerTls, client?: ClientTls): https.Requ
       ...(server.ciphers ? { ciphers: server.ciphers } : {}),
       ...(server.serverName ? { servername: server.serverName } : {}),
       ...(server.auto ? { rejectUnauthorized: false } : {}),
-      ...(server.crlFile || server.allowedCommonNames?.length || server.allowedHostnames?.length
-        ? { checkServerIdentity: checkPeerIdentity(server.crlFile, server) } : {}) } : {}),
+      checkServerIdentity: checkPeerIdentity(server.crlFile, server) } : {}),
     ...(client?.rootCertificates ? { ca: client.rootCertificates } : {}),
     ...(client?.certificateChain ? { cert: client.certificateChain } : {}),
     ...(client?.privateKey ? { key: client.privateKey } : {}),

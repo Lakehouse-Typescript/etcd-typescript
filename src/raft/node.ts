@@ -78,6 +78,16 @@ function copyConfig(config: Configuration): Configuration {
     ...(config.removed?.length ? { removed: [...config.removed] } : {}) };
 }
 
+function olderVersion(next: string, previous: string): boolean {
+  const a = /^(\d+)\.(\d+)\.(\d+)$/.exec(next);
+  const b = /^(\d+)\.(\d+)\.(\d+)$/.exec(previous);
+  if (!a || !b) return false;
+  for (let i = 1; i <= 3; i++) {
+    if (Number(a[i]) !== Number(b[i])) return Number(a[i]) < Number(b[i]);
+  }
+  return false;
+}
+
 function validateConfig(config: Configuration): void {
   const ids = new Set<string>(), urls = new Map<string, string>();
   if (!config.members.some((m) => !m.learner)) throw new EtcdError(RpcCode.FailedPrecondition, "cluster needs a voter");
@@ -416,7 +426,23 @@ export class Raft {
     const term = this.hard.term, versions = this.state.versions;
     let target: string | undefined;
     if (versions.downgrade?.enabled) {
-      if (versions.cluster !== versions.downgrade.targetVersion) target = versions.downgrade.targetVersion;
+      const requested = versions.downgrade.targetVersion, current = versions.cluster;
+      if (current === requested) return;
+      const members = this.config.members.filter((member) => member.id !== this.id);
+      if (members.length && !this.options.transport.memberVersion) return;
+      this.checkingVersion = true;
+      try {
+        const peers = await Promise.all(members.map((member) => this.options.transport.memberVersion!(member)));
+        const parsed = ["3.7.0", ...peers].map((version) => /^(\d+)\.(\d+)\.\d+(?:[-+].*)?$/.exec(version));
+        const from = /^(\d+)\.(\d+)\.\d+$/.exec(current), to = /^(\d+)\.(\d+)\.0$/.exec(requested);
+        if (!from || !to || parsed.some((version) => !version)) return;
+        const minimum = parsed.map((version) => [Number(version![1]), Number(version![2])] as const)
+          .sort(([a, b], [c, d]) => a - c || b - d)[0]!;
+        if (Number(from[1]) !== Number(to[1]) || Number(from[2]) !== Number(to[2]) + 1 ||
+          minimum[0] !== Number(to[1]) || minimum[1] !== Number(to[2]) + 1 ||
+          versions.cluster !== current || !versions.downgrade?.enabled || versions.downgrade.targetVersion !== requested) return;
+        target = requested;
+      } catch { return; } finally { this.checkingVersion = false; }
     } else if (versions.cluster !== "3.7.0" && this.options.transport.memberVersion) {
       this.checkingVersion = true;
       try {
@@ -803,6 +829,7 @@ export class Raft {
       const entry = this.entryAt(this.applied + 1);
       if (!entry) throw new Error("Missing committed Raft entry");
       const previousRevision = this.state.mvcc.revision;
+      const previousVersion = this.state.versions.cluster;
       const started = entry.value.kind === "command" ? performance.now() : undefined;
       let value: unknown;
       let error: Error | undefined;
@@ -865,6 +892,10 @@ export class Raft {
       }
       this.applied = entry.index;
       this.backendPending += this.state.mvcc.revision !== previousRevision ? Math.max(1, this.state.mvcc.lastCommitSize) : 1;
+      if (!error && olderVersion(this.state.versions.cluster, previousVersion)) {
+        // Older servers must start after the downgrade entry has been applied.
+        this.takeSnapshot();
+      }
       if (entry.requestId) this.log("raft.request_applied", { index: entry.index, requestId: entry.requestId, kind: entry.value.kind,
         ...(error ? { error: error.message } : {}) });
       const retirement = !error && (entry.value.kind === "configuration" || entry.value.kind === "confChange") &&
@@ -892,7 +923,7 @@ export class Raft {
       }
       this.events.emit("applied");
     }
-    if (this.applied - (this.snap?.index ?? 0) >= this.snapshotCount) this.takeSnapshot();
+    if (this.applied - (this.snap?.index ?? 0) > this.snapshotCount) this.takeSnapshot();
     if (!this.storage.checkpointed || this.backendPending >= this.backendBatchLimit) this.checkpoint();
     else this.scheduleBackendCheckpoint();
   }
@@ -961,6 +992,7 @@ export class Raft {
     this.logBase = compactTo;
     this.entries = this.entries.filter((e) => e.index > compactTo);
     this.snap = snapshot;
+    this.log("raft.snapshot_saved", { "snapshot-index": snapshot.index });
     return snapshot;
   }
 
@@ -983,7 +1015,8 @@ export class Raft {
           const response = await this.options.transport.snapshot(member, { term, leaderId: this.id, snapshot });
           if (response.term > this.hard.term) { this.stepDown(response.term); return; }
           if (!this.isLeader || this.hard.term !== term || response.index < snapshot.index) return;
-          this.log("raft.snapshot_sent", { index: snapshot.index, memberId: member.id });
+          this.log("raft.snapshot_sent", { index: snapshot.index, memberId: member.id,
+            "snapshot-index": snapshot.index, "remote-peer-id": BigInt(member.id).toString(16) });
           this.recordAck(member);
           this.matched.set(member.id, snapshot.index);
           this.next.set(member.id, snapshot.index + 1);

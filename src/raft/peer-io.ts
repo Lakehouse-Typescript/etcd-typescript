@@ -1,4 +1,4 @@
-import type { ClientRequest, ServerResponse } from "node:http";
+import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
 
 export function peerTimeout(value?: number): number {
   if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 2_147_483_647)) {
@@ -31,4 +31,32 @@ export function endPeer(request: ClientRequest, data: Buffer, timeout: number): 
   request.once("finish", clear);
   request.once("close", clear);
   request.end(data);
+}
+
+export async function readPeerFrames(stream: IncomingMessage, receive: (frame: Buffer) => void): Promise<void> {
+  const header = Buffer.allocUnsafe(8);
+  let headerSize = 0, size = 0, received = 0;
+  let chunks: Buffer[] = [];
+  for await (const input of stream) {
+    const chunk = Buffer.isBuffer(input) ? input : Buffer.from(input as Uint8Array);
+    for (let offset = 0; offset < chunk.length;) {
+      if (headerSize < 8) {
+        const count = Math.min(8 - headerSize, chunk.length - offset);
+        chunk.copy(header, headerSize, offset, offset + count);
+        headerSize += count; offset += count;
+        if (headerSize < 8) continue;
+        const length = header.readBigUInt64BE();
+        if (!length || length > 512n * 1024n * 1024n) throw new Error("Invalid Raft stream frame size");
+        size = Number(length);
+      }
+      const count = Math.min(size - received, chunk.length - offset);
+      if (count) chunks.push(chunk.subarray(offset, offset + count));
+      received += count; offset += count;
+      if (received === size) {
+        receive(Buffer.concat(chunks, size));
+        headerSize = 0; size = 0; received = 0; chunks = [];
+      }
+    }
+  }
+  if (headerSize || received) throw new Error("Incomplete Raft stream frame");
 }

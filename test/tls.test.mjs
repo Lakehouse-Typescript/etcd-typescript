@@ -320,9 +320,11 @@ test("certificate name restrictions match certificate SANs and common names", { 
     const { serverCert } = await certificates(directory);
     const certificate = new X509Certificate(serverCert).toLegacyObject();
     assert.equal(checkPeerIdentity(undefined, { allowedCommonNames: ["localhost"] })("localhost", certificate), undefined);
+    assert.equal(checkPeerIdentity(undefined, { allowedCommonNames: ["other", "localhost"] })("localhost", certificate), undefined);
     assert.equal(checkPeerIdentity(undefined, { allowedHostnames: ["127.0.0.1"] })("localhost", certificate), undefined);
     assert.ok(checkPeerIdentity(undefined, { allowedHostnames: ["other.example"] })("localhost", certificate) instanceof Error);
     assert.ok(checkPeerIdentity(undefined, { allowedCommonNames: ["other"] })("localhost", certificate) instanceof Error);
+    assert.ok(checkPeerIdentity(undefined, { allowedCommonNames: ["other", "another"] })("localhost", certificate) instanceof Error);
     assert.throws(() => validateCertificateRestrictions({ allowedCommonNames: ["a"], allowedHostnames: ["b"] }));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

@@ -114,6 +114,11 @@ export function acceptCertificate(socket: TLSSocket, path?: string, restrictions
 }
 
 export function checkPeerIdentity(path?: string, restrictions?: CertificateRestrictions): typeof checkServerIdentity {
-  return (host, certificate) => checkServerIdentity(host, certificate) ?? certificateError(certificate, restrictions) ??
-    (path ? revocationError(certificate, path) : undefined);
+  return (host, certificate) => {
+    const error = checkServerIdentity(host, certificate);
+    if (error) return error;
+    const names = certificate.subjectaltname ?? "";
+    if (!isIP(host) && !/(?:^|, )DNS:/.test(names)) return new Error("Peer certificate has no DNS subject alternative name");
+    return certificateError(certificate, restrictions) ?? (path ? revocationError(certificate, path) : undefined);
+  };
 }

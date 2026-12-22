@@ -11,6 +11,62 @@ import { RaftStorage } from "../dist/raft/storage.js";
 import { BoltReader, writeBolt } from "../dist/storage/bolt.js";
 import { EtcdWal } from "../dist/storage/wal.js";
 
+test("a cluster downgrade writes a snapshot before later entries are replayed", () => {
+  const directory = mkdtempSync(join(tmpdir(), "etcd-downgrade-snapshot-")), identity = identityFor({});
+  let storage, raft, wal;
+  try {
+    storage = new RaftStorage(directory, identity);
+    const commands = [
+      { kind: "clusterVersion", version: "3.7.0" },
+      { kind: "clusterVersion", version: "3.6.0" },
+      { kind: "put", request: { key: Buffer.from("after"), value: Buffer.from("downgrade") } },
+    ];
+    const entries = [{ index: 1, term: 1, value: { kind: "noop" }, wire: bootstrapWire(identity.genesis.members[0]) },
+      ...commands.map((command, i) => {
+        const value = { kind: "command", entry: { command } };
+        return { index: i + 2, term: 1, value, wire: encodeLogValue(value, identity.genesis) };
+      })];
+    storage.replace(1, entries, { term: 1, votedFor: null, commitIndex: 4 });
+    storage.close();
+    const events = [];
+    raft = new Raft({ directory, identity, transport: {}, log: (event, fields) => events.push({ event, fields }) });
+    assert.equal(raft.state.versions.cluster, "3.6.0");
+    assert.ok(events.some(({ event, fields }) => event === "raft.snapshot_saved" && fields["snapshot-index"] === 3));
+    raft.close();
+    wal = new EtcdWal(join(directory, "member", "wal"), identity);
+    assert.equal(wal.latestSnapshot.index, 3);
+    wal.close();
+    raft = new Raft({ directory, identity, transport: {} });
+    assert.equal(raft.state.versions.storage, "3.6.0");
+    assert.equal(Buffer.from(raft.state.mvcc.range({ key: Buffer.from("after") }).kvs[0].value).toString(), "downgrade");
+  } finally { raft?.close(); storage?.close(); wal?.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("disk snapshots follow the configured entry count", () => {
+  const directory = mkdtempSync(join(tmpdir(), "etcd-snapshot-count-"));
+  const raft = new Raft({ directory, identity: identityFor({}), transport: {}, snapshotCount: 2 });
+  try {
+    const append = () => {
+      const index = raft.lastIndex + 1, term = raft.hard.term;
+      const entry = { index, term, value: { kind: "noop" }, wire: { type: 0, data: Buffer.alloc(0) } };
+      raft.storage.replace(index, [entry], raft.hard);
+      raft.entries.push(entry);
+      raft.hard.commitIndex = index;
+      raft.storage.hardState(raft.hard);
+      raft.applyCommitted();
+    };
+    append();
+    assert.equal(raft.snap, undefined);
+    append();
+    assert.equal(raft.snap.index, 3);
+    append();
+    append();
+    assert.equal(raft.snap.index, 3);
+    append();
+    assert.equal(raft.snap.index, 6);
+  } finally { raft.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("forced recovery replaces the uncommitted WAL suffix", () => {
   const directory = mkdtempSync(join(tmpdir(), "etcd-force-suffix-")), identity = identityFor({});
   const storage = new RaftStorage(directory, identity);

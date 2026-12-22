@@ -5,9 +5,10 @@ const levels = ["debug", "info", "warn", "error", "panic", "fatal"] as const;
 type Level = typeof levels[number];
 
 function eventLevel(event: string): Level {
+  if (event === "raft.shutdown_transfer_failed") return "warn";
   if (event.endsWith("_failed")) return "error";
   if (event === "raft.quorum_lost" || event.endsWith("_slow") || event === "config.deprecated" || event === "peer.tls_rejected") return "warn";
-  if (["server.started", "server.ready", "server.serving", "storage.bootstrap_skipped"].includes(event)) return "info";
+  if (["server.started", "server.ready", "server.serving", "storage.bootstrap_skipped", "raft.snapshot_saved", "raft.snapshot_sent"].includes(event)) return "info";
   return "debug";
 }
 
@@ -18,6 +19,9 @@ const messages: Record<string, string> = {
   "storage.bootstrap_skipped": "Skipping defragmentation",
   "grpc.request_slow": "request stats",
   "peer.tls_rejected": "rejected connection on peer endpoint",
+  "raft.shutdown_transfer_failed": "leadership transfer failed",
+  "raft.snapshot_saved": "saved snapshot to disk",
+  "raft.snapshot_sent": "sent database snapshot",
 };
 
 function caller(boundary: (event: string, fields: Record<string, unknown>) => void): string {
