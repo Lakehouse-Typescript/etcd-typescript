@@ -440,6 +440,7 @@ export class GrpcServer {
           socket.on("data", inspect);
         });
       listener.on("connection", (socket) => {
+        socket.setNoDelay(true);
         this.sockets.add(socket);
         socket.once("close", () => this.sockets.delete(socket));
         socket.on("error", () => {});

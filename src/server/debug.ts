@@ -1,10 +1,9 @@
-import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
 import { PerformanceObserver } from "node:perf_hooks";
+import { nativeBindings } from "../core/native.js";
 import type { Raft } from "../raft/node.js";
 
-const require = createRequire(import.meta.url);
-const platform = require("../../build/Release/etcd_lock.node") as { fdLimit(): number };
+const platform = nativeBindings();
 let collections = 0;
 const observer = new PerformanceObserver((items) => { collections += items.getEntries().length; });
 observer.observe({ entryTypes: ["gc"] });

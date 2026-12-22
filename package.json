@@ -36,11 +36,14 @@
     "etcd-ts": "bin/etcd-ts.js"
   },
   "scripts": {
+    "install": "node scripts/install-native.mjs",
+    "build:native": "node scripts/install-native.mjs --required",
     "build": "node scripts/compile-proto.mjs && tsc -p tsconfig.json",
     "generate:proto": "node scripts/generate-proto.mjs",
     "check:protocol": "node scripts/check-protocol.mjs",
-    "test": "npm run build && node --test --test-concurrency=1 test/native.test.mjs test/storage.test.mjs test/versions.test.mjs test/compactor.test.mjs test/lease-checkpoint.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs test/features.test.mjs test/server-cli.test.mjs test/profiling.test.mjs test/metrics.test.mjs test/tokens.test.mjs test/tls.test.mjs test/peer-certificates.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/logging.test.mjs test/operations.test.mjs",
+    "test": "npm run build && node --test --test-concurrency=1 test/regressions.test.mjs test/native.test.mjs test/storage.test.mjs test/versions.test.mjs test/compactor.test.mjs test/lease-checkpoint.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs test/features.test.mjs test/server-cli.test.mjs test/profiling.test.mjs test/metrics.test.mjs test/tokens.test.mjs test/tls.test.mjs test/peer-certificates.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/logging.test.mjs test/operations.test.mjs",
     "test:reference": "npm run build && node --test --test-concurrency=1 test/reference.test.mjs test/mixed.test.mjs test/disk.test.mjs test/membership.test.mjs test/cli-interop.test.mjs test/tls.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs",
+    "test:cluster-regressions": "npm run build && node --test --test-concurrency=1 test/cluster-regressions.test.mjs",
     "test:upstream": "npm run build && node scripts/test-upstream.mjs",
     "test:upstream:cluster": "npm run build && node scripts/test-upstream.mjs cluster",
     "test:upstream:recovery": "npm run build && node scripts/test-upstream.mjs recovery",

@@ -114,7 +114,7 @@ export class EtcdState {
       case "leaseRenew":
         this.authorizeLease(identity, int64(command.id), true);
         return this.leases.renew(int64(command.id), BigInt(command.now)).toString();
-      case "leaseExpire": return this.leases.expire(int64(command.id), command.deadline, BigInt(command.now));
+      case "leaseExpire": return this.leases.expire(int64(command.id));
       case "downgrade":
         this.versions.downgrade = { enabled: command.enabled, targetVersion: command.enabled ? command.version : "" };
         return;
@@ -123,9 +123,7 @@ export class EtcdState {
         this.versions.storage = command.version;
         return;
       case "auth":
-        if (command.command.kind !== "userChangePassword" || command.command.name !== identity?.name) {
-          this.auth.requireAdmin(identity);
-        }
+        this.auth.requireAdmin(identity);
         return this.auth.apply(command.command);
       case "alarm":
         this.auth.requireAdmin(identity);

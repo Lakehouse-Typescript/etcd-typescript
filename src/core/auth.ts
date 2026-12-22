@@ -261,7 +261,19 @@ export class AuthStore {
 
 export class SimpleTokenStore {
   private tokens = new Map<string, { name: string; expires: number }>();
+  private cleanup: NodeJS.Timeout | undefined;
   constructor(private readonly lifetimeMs = 300_000) {}
+
+  private scheduleCleanup(): void {
+    if (this.cleanup || !this.tokens.size) return;
+    this.cleanup = setTimeout(() => {
+      this.cleanup = undefined;
+      const now = Date.now();
+      for (const [token, record] of this.tokens) if (record.expires <= now) this.tokens.delete(token);
+      this.scheduleCleanup();
+    }, Math.max(1, Math.min(this.lifetimeMs, 60_000)));
+    this.cleanup.unref();
+  }
 
   prefix(): string {
     const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -277,6 +289,7 @@ export class SimpleTokenStore {
     if (!auth.canIssueToken(name) || !prefix || prefix.includes(".")) fail("authentication failed, invalid user ID or password", RpcCode.InvalidArgument);
     const token = `${prefix}.${index}`;
     this.tokens.set(token, { name, expires: Date.now() + this.lifetimeMs });
+    this.scheduleCleanup();
     return token;
   }
   verify(token: string, revision: string, now = Date.now()): AuthIdentity {
@@ -286,5 +299,9 @@ export class SimpleTokenStore {
     return { name: record.name, revision };
   }
   invalidateUser(name: string): void { for (const [token, record] of this.tokens) if (record.name === name) this.tokens.delete(token); }
-  clear(): void { this.tokens.clear(); }
+  clear(): void {
+    this.tokens.clear();
+    if (this.cleanup) clearTimeout(this.cleanup);
+    this.cleanup = undefined;
+  }
 }

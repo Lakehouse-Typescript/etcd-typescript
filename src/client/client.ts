@@ -180,9 +180,10 @@ export class EtcdClient {
   }
 
   async keepAliveOnce(id: Int64, options: CallOptions = {}): Promise<string> {
+    const deadline = Date.now() + (options.timeoutMs ?? 5000);
     const { client, definition, metadata } = await this.transport.stream("Lease", "LeaseKeepAlive", options);
     const stream = client.makeBidiStreamRequest(definition.path, definition.requestSerialize, definition.responseDeserialize,
-      metadata, { deadline: Date.now() + (options.timeoutMs ?? 5000) });
+      metadata, { deadline });
     const abort = () => stream.cancel();
     options.signal?.addEventListener("abort", abort, { once: true });
     try {

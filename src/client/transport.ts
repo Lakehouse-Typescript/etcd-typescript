@@ -57,11 +57,15 @@ export class GrpcTransport {
       if (signal?.aborted) throw new EtcdError(RpcCode.Cancelled, "Request cancelled");
       const index = (this.current + offset++) % this.clients.length;
       const client = this.clients[index]!;
+      const remaining = deadline - Date.now();
+      const waitMs = this.clients.length > 1
+        ? Math.min(this.connectTimeoutMs, Math.max(1, Math.ceil(remaining / this.clients.length)))
+        : this.connectTimeoutMs;
       try {
         await new Promise<void>((resolve, reject) => {
           const abort = () => reject(new EtcdError(RpcCode.Cancelled, "Request cancelled"));
           signal?.addEventListener("abort", abort, { once: true });
-          client.waitForReady(Math.min(deadline, Date.now() + this.connectTimeoutMs), (error) => {
+          client.waitForReady(Math.min(deadline, Date.now() + waitMs), (error) => {
             signal?.removeEventListener("abort", abort);
             if (error) reject(error); else resolve();
           });
@@ -114,21 +118,28 @@ export class GrpcTransport {
 
   async unary<T>(service: ServiceName, name: string, request: object, options: CallOptions = {}, readOnly = false): Promise<T> {
     const deadline = Date.now() + (options.timeoutMs ?? this.timeoutMs);
-    let attempts = 0;
+    let attempts = 0, refreshed = false;
     while (true) {
       const client = await this.ready(deadline, options.signal);
-      const token = service === "Auth" && name === "Authenticate" ? undefined : await this.authenticate(client, deadline, options.signal);
-      try { return await this.dispatch<T>(client, service, name, request, token, deadline, options.signal); }
+      const remaining = deadline - Date.now();
+      const attemptDeadline = readOnly && this.clients.length > 1 && attempts < this.clients.length - 1
+        ? Math.min(deadline, Date.now() + Math.max(1, Math.min(this.connectTimeoutMs,
+          Math.ceil(remaining / Math.max(1, this.clients.length - attempts))))) : deadline;
+      try {
+        const token = service === "Auth" && name === "Authenticate" ? undefined : await this.authenticate(client, attemptDeadline, options.signal);
+        return await this.dispatch<T>(client, service, name, request, token, attemptDeadline, options.signal);
+      }
       catch (error) {
-        if (error instanceof EtcdError && this.options.username !== undefined && this.token && attempts === 0 &&
+        if (error instanceof EtcdError && this.options.username !== undefined && this.token && !refreshed &&
           /invalid auth token|revision in header is old|revision of auth store is old/i.test(error.message)) {
           this.token = undefined;
-          attempts++;
+          refreshed = true;
           continue;
         }
-        if (readOnly && error instanceof EtcdError && error.code === RpcCode.Unavailable && attempts < this.clients.length) {
+        if (readOnly && error instanceof EtcdError &&
+          (error.code === RpcCode.Unavailable || error.code === RpcCode.DeadlineExceeded) &&
+          ++attempts < this.clients.length && Date.now() < deadline && !options.signal?.aborted) {
           this.current = (this.current + 1) % this.clients.length;
-          attempts++;
           continue;
         }
         throw error;

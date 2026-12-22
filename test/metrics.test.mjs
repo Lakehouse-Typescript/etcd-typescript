@@ -21,6 +21,10 @@ test("metrics follow operations, leases, watches, and gRPC calls", { timeout: 20
     watch.write({ create_request: { key: Buffer.from("/watch") } });
     assert.equal((await responses.next()).value.created, true);
     const active = await read();
+    assert.match(active, /etcd_disk_wal_fsync_duration_seconds_count [1-9]\d*\n/);
+    assert.match(active, /etcd_disk_backend_commit_duration_seconds_count [1-9]\d*\n/);
+    assert.match(active, /etcd_server_leader_changes_seen_total [1-9]\d*\n/);
+    assert.match(active, /etcd_server_proposals_failed_total 0\n/);
     assert.match(active, /process_cpu_seconds_total [\d.]+\n/);
     assert.match(active, /nodejs_heap_size_used_bytes \d+\n/);
     assert.match(active, /etcd_debugging_mvcc_watch_stream_total 1\n/);

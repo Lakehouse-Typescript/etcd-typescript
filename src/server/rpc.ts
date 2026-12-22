@@ -90,6 +90,7 @@ export class RpcRouter {
     }
     this.metrics = new ServerMetrics(extensiveMetrics);
     this.coordination = new Coordination(raft, (cost) => this.checkQuota(cost));
+    raft.onFatal(() => this.notifyHealth());
   }
 
   observeUnary(service: string, method: string, started: number): void {
@@ -99,7 +100,7 @@ export class RpcRouter {
     }
   }
 
-  get serving(): boolean { return !this.stopHealthOnDefrag || this.defragmenting === 0; }
+  get serving(): boolean { return this.raft.isAvailable && (!this.stopHealthOnDefrag || this.defragmenting === 0); }
 
   onHealthChange(listener: (serving: boolean) => void): () => void {
     this.healthListeners.add(listener);
@@ -123,6 +124,9 @@ export class RpcRouter {
   }
 
   checkRequest(service: string, name: string, request: Wire, context: RpcContext, streaming = false): void {
+    if (!this.raft.isAvailable && service !== "Health") {
+      throw new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable");
+    }
     if (this.raft.isLearner) {
       const supported = streaming ? service === "Maintenance" && name === "Snapshot"
         : service === "Maintenance" && name === "Status" || service === "KV" && name === "Range" && request.serializable;
@@ -361,7 +365,7 @@ export class RpcRouter {
       this.admin(identity);
       return this.decorate(name === "UserList" ? { users: auth.userNames() } : { roles: auth.roleNames() });
     }
-    if (name !== "UserChangePassword" || identity?.name !== r.name) this.admin(identity);
+    this.admin(identity);
     let command: AuthCommand;
     switch (name) {
       case "AuthEnable": command = { kind: "enable" }; break;
@@ -435,7 +439,7 @@ export class RpcRouter {
         downgradeInfo: { enabled: state.versions.downgrade?.enabled ?? false, targetVersion: state.versions.downgrade?.targetVersion ?? "" },
         isLearner: this.raft.configuration.members.find((m) => m.id === this.raft.id)?.learner ?? false,
         errors: [...(this.raft.leaderId ? [] : ["etcdserver: no leader"]),
-          ...state.alarms().map((a) => `${a.memberId === "0" ? "" : "memberID:" + a.memberId + " "}alarm:${a.alarm}`)] });
+          ...state.alarms().map((a) => `${a.memberId === "0" ? "" : "memberID:" + a.memberId + "  "}alarm:${a.alarm}`)] });
     }
     if (name === "Alarm") {
       const action = enumeration(r.action, ["GET", "ACTIVATE", "DEACTIVATE"]);

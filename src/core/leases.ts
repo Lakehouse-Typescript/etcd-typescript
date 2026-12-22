@@ -48,7 +48,7 @@ export class LeaseStore {
 
   renew(id: bigint, now: bigint): bigint {
     const lease = this.leases.get(id.toString());
-    if (!lease) return 0n;
+    if (!lease || BigInt(lease.deadline) <= now) return 0n;
     this.metrics.renewed++;
     lease.deadline = (now + int64(lease.checkpoint ?? lease.ttl) * 1000n).toString();
     return int64(lease.ttl);
@@ -79,9 +79,9 @@ export class LeaseStore {
       .map(({ id, deadline }) => ({ id, deadline }));
   }
 
-  expire(id: bigint, deadline: string, now: bigint): void {
-    const lease = this.leases.get(id.toString());
-    if (lease && lease.deadline === deadline && BigInt(deadline) <= now) this.revoke(id);
+  expire(id: bigint): void {
+    // Expiration is decided by the leader before it is committed to the log.
+    if (this.exists(id)) this.revoke(id);
   }
 
   list(): string[] { return [...this.leases.keys()]; }

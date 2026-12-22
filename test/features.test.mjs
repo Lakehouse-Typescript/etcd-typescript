@@ -97,7 +97,7 @@ test("periodic and compaction checks raise alarms for inconsistent members", asy
 
 test("defragmentation changes health only when enabled and restores it on failure", async () => {
   const events = [];
-  const raft = { defragment() { throw new Error("storage failure"); } };
+  const raft = { isAvailable: true, onFatal() { return () => {}; }, defragment() { throw new Error("storage failure"); } };
   const router = new RpcRouter(raft, true);
   const unsubscribe = router.onHealthChange((serving) => events.push(serving));
   const task = router.defragment();

@@ -91,7 +91,7 @@ function addPut(writes: Writes, key: Uint8Array): void {
   writes.puts.set(id, key);
 }
 
-export function validateTxn(request: TxnRequest, budget: number): void {
+export function validateTxn(request: TxnRequest, budget = Infinity): void {
   const compares = request.compare ?? [], success = request.success ?? [], failure = request.failure ?? [];
   const size = Math.max(compares.length, success.length, failure.length);
   if (size > budget) throw errors.invalid("too many operations in txn request");
@@ -180,7 +180,7 @@ class View {
     if (revision > 0n && revision < this.store.compactRevision) throw errors.compacted();
     const current = revision <= 0n || revision === this.revision;
     const at = revision <= 0n ? this.store.revision : revision;
-    const ids = new Set(this.store.ids());
+    const ids = new Set(this.store.idsInRange(key, end));
     if (current) for (const id of this.staged.keys()) ids.add(id);
     const kvs: KeyValue[] = [];
     for (const id of ids) {
@@ -327,7 +327,9 @@ class View {
 export class MvccStore {
   readonly metrics = { ranges: 0, puts: 0, deletes: 0, transactions: 0, putBytes: 0 };
   private histories = new Map<string, Version[]>();
+  private keys: Buffer[] = [];
   private eventHistory = new Map<string, WatchEvent[]>();
+  private eventRevisions: bigint[] = [];
   private listeners = new Set<RevisionListener>();
   private currentRevision = 1n;
   private compacted = -1n;
@@ -356,6 +358,30 @@ export class MvccStore {
   get keyCount(): number { return this.liveKeys; }
   get lastCommitSize(): number { return this.eventHistory.get(this.currentRevision.toString())?.length ?? 0; }
   ids(): IterableIterator<string> { return this.histories.keys(); }
+
+  private keyPosition(key: Uint8Array): number {
+    let low = 0, high = this.keys.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (Buffer.compare(this.keys[mid]!, key) < 0) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  *idsInRange(start: Uint8Array, end?: Uint8Array): IterableIterator<string> {
+    if (!end?.length) {
+      const id = keyId(start);
+      if (this.histories.has(id)) yield id;
+      return;
+    }
+    const unbounded = end.length === 1 && end[0] === 0;
+    for (let i = this.keyPosition(start); i < this.keys.length; i++) {
+      const key = this.keys[i]!;
+      if (!unbounded && Buffer.compare(key, end) >= 0) break;
+      yield keyId(key);
+    }
+  }
 
   at(id: string, revision: bigint): KeyValue | undefined {
     const versions = this.histories.get(id);
@@ -407,7 +433,9 @@ export class MvccStore {
   }
 
   txn(request: TxnRequest): TxnResponse {
-    validateTxn(request, this.maxTxnOps);
+    // The receiving server enforces its configured limit before proposing the transaction.
+    // Applying a committed entry must produce the same result on every member.
+    validateTxn(request);
     let readStore: MvccStore = this;
     if (!this.sharedBuffer && hasWrites(request)) {
       readStore = new MvccStore(this.leaseExists, this.maxTxnOps);
@@ -456,7 +484,11 @@ export class MvccStore {
       if (event.type === "DELETE") this.liveKeys--;
       else if (!event.prev_kv) this.liveKeys++;
       const id = keyId(event.kv.key);
-      const versions = this.histories.get(id) ?? [];
+      let versions = this.histories.get(id);
+      if (!versions) {
+        versions = [];
+        this.keys.splice(this.keyPosition(event.kv.key), 0, Buffer.from(event.kv.key));
+      }
       versions.push({ kv: copyKv(event.kv), deleted: event.type === "DELETE", sub });
       this.retainedBytes += versionSize(event.kv);
       this.histories.set(id, versions);
@@ -464,6 +496,7 @@ export class MvccStore {
     this.currentRevision = revision;
     const events = view.events.map(copyEvent);
     this.eventHistory.set(revision.toString(), events);
+    this.eventRevisions.push(revision);
     for (const listener of this.listeners) {
       try { listener(revision, events.map(copyEvent)); } catch { /* A watcher cannot interrupt a commit. */ }
     }
@@ -476,11 +509,14 @@ export class MvccStore {
 
   replay(start: bigint): Array<[bigint, WatchEvent[]]> {
     if (start < this.compacted) throw errors.compacted();
-    return [...this.eventHistory].map(([revision, events]): [bigint, WatchEvent[]] =>
-      [BigInt(revision), events])
-      .filter(([revision]) => revision >= start && revision <= this.currentRevision)
-      .sort(([a], [b]) => compareNumbers(a, b))
-      .map(([revision, events]) => [revision, events.map(copyEvent)]);
+    let low = 0, high = this.eventRevisions.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (this.eventRevisions[mid]! < start) low = mid + 1;
+      else high = mid;
+    }
+    return this.eventRevisions.slice(low).map((revision) =>
+      [revision, this.eventHistory.get(revision.toString())!.map(copyEvent)]);
   }
 
   compact(revision: bigint): Header {
@@ -493,6 +529,7 @@ export class MvccStore {
       if (int64(rev) < revision) this.eventHistory.delete(rev);
       else if (int64(rev) === revision) this.eventHistory.set(rev, events.map(({ type, kv }) => ({ type, kv })));
     }
+    this.eventRevisions = this.eventRevisions.filter((rev) => rev >= revision);
     this.compactRequested = revision;
     this.startCompaction();
     return header(this.currentRevision);
@@ -513,7 +550,10 @@ export class MvccStore {
             const count = compactable(versions, revision), remove = Math.min(count, remaining);
             if (remove) {
               for (const version of versions.splice(0, remove)) this.retainedBytes -= versionSize(version.kv);
-              if (!versions.length) this.histories.delete(id);
+              if (!versions.length) {
+                this.histories.delete(id);
+                this.keys.splice(this.keyPosition(Buffer.from(id, "base64")), 1);
+              }
             }
             remaining -= Math.max(1, remove);
             if (remove === count) index++;
@@ -580,6 +620,8 @@ export class MvccStore {
     this.compactRequested = this.compacted;
     this.histories = new Map(snapshot.entries.map(([id, versions]) =>
       [id, versions.map((v) => ({ ...v, sub: v.sub ?? 0, kv: copyKv(v.kv) }))]));
+    this.keys = [...this.histories.values()].filter((versions) => versions.length > 0)
+      .map((versions) => Buffer.from(versions[0]!.kv.key)).sort(Buffer.compare);
     this.retainedBytes = 0;
     this.liveKeys = 0;
     for (const versions of this.histories.values()) {
@@ -587,5 +629,6 @@ export class MvccStore {
       if (versions.length && !versions.at(-1)?.deleted) this.liveKeys++;
     }
     this.eventHistory = new Map(snapshot.events.map(([rev, events]) => [rev, events.map(copyEvent)]));
+    this.eventRevisions = [...this.eventHistory.keys()].map(BigInt).sort(compareNumbers);
   }
 }

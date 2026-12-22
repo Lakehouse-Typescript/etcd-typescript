@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { createRequire } from "node:module";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32c } from "../core/hash.js";
+import { Histogram } from "../core/metrics.js";
+import { nativeBindings } from "../core/native.js";
 import { encodeBytes, encodeVarints } from "../protocol/wire.js";
 import { BoltReader, type FreelistType } from "../storage/bolt.js";
 import { exportEtcdSnapshot } from "../storage/export.js";
@@ -13,10 +14,7 @@ import { encodeSnapshot, type RaftConfState } from "./codec.js";
 import { decodeLogEntry, encodeLogEntry } from "./log-codec.js";
 import type { Configuration, HardState, LogEntry, NodeIdentity, PersistentState, Snapshot } from "./types.js";
 
-const native = createRequire(import.meta.url)("../../build/Release/etcd_lock.node") as {
-  pinFile(fd: number): object;
-  releaseFile(file: object): void;
-};
+const native = nativeBindings();
 
 function confState(config: Configuration): RaftConfState {
   return { voters: config.members.filter((m) => !m.learner).map((m) => m.id),
@@ -40,6 +38,7 @@ function indexFromMeta(value: Buffer | undefined): number {
 }
 
 export class RaftStorage {
+  readonly commitDuration = new Histogram(Array.from({ length: 14 }, (_, i) => 0.001 * 2 ** i));
   private readonly wal: EtcdWal;
   private readonly snapDirectory: string;
   private readonly dbPath: string;
@@ -105,6 +104,7 @@ export class RaftStorage {
   }
 
   identity(): NodeIdentity { return this.memberIdentity; }
+  get fsyncDuration(): Histogram { return this.wal.fsyncDuration; }
   get checkpointed(): number { return this.checkpointIndex; }
 
   localSecret(): Buffer {
@@ -123,12 +123,16 @@ export class RaftStorage {
 
   checkpoint(snapshot: Snapshot, compact = false): void {
     if (!snapshot.index || snapshot.index <= this.checkpointIndex) return;
-    const data = exportEtcdSnapshot(snapshot, compact ? 0 : this.backendSize.total, this.freelistType);
-    const size = new BoltReader(data).size();
-    atomicFile(this.snapDirectory, "db", data, this.unsafeNoFsync);
-    this.pinBackend();
-    this.backendSize = size;
-    this.checkpointIndex = snapshot.index;
+    const started = performance.now();
+    try {
+      const data = exportEtcdSnapshot(snapshot, compact ? 0 : this.backendSize.total, this.freelistType);
+      const size = new BoltReader(data).size();
+      atomicFile(this.snapDirectory, "db", data, this.unsafeNoFsync);
+      this.pinBackend();
+      this.backendSize = size;
+      this.checkpointIndex = snapshot.index;
+    }
+    finally { this.commitDuration.observe((performance.now() - started) / 1000); }
   }
 
   saveSnapshot(snapshot: Snapshot, hard: HardState, keepSuffix: boolean): void {

@@ -537,6 +537,13 @@ test("membership health includes recent Raft acknowledgements", () => {
   });
   const change = { kind: "add", member: { ...members[0], id: "3", learner: true } };
   assert.doesNotThrow(() => raft.checkReconfiguration(change));
+  const health = raft.peerHealth.get("2");
+  raft.peerHealth.delete("2");
+  assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
+  raft.peerHealth.set("2", health);
+  raft.activeSince.delete("2");
+  assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
+  raft.activeSince.set("2", now - 5500);
   raft.role = "follower";
   assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
   raft.peerHealth.get("2").since = now - 5500;

@@ -1,0 +1,327 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import * as grpc from "@grpc/grpc-js";
+import { EtcdClient, Session } from "../dist/index.js";
+import { LeaseStore } from "../dist/core/leases.js";
+import { SimpleTokenStore, AuthStore } from "../dist/core/auth.js";
+import { nativeBindings } from "../dist/core/native.js";
+import { MvccStore, validateTxn } from "../dist/core/mvcc.js";
+import { EtcdState } from "../dist/core/state.js";
+import { decodeInternalRequest, encodeInternalRequest } from "../dist/raft/requests.js";
+import { EtcdWal } from "../dist/storage/wal.js";
+import { identityFor } from "../dist/server/config.js";
+import { createEtcdServer } from "../dist/server/index.js";
+import { enforceKeepalive } from "../dist/server/keepalive.js";
+import { services } from "../dist/protocol/schema.js";
+import { native, ports, url } from "./support.mjs";
+
+const b = (value) => Buffer.from(value);
+
+test("committed lease expiry agrees across clocks and wire formats", () => {
+  const removed = [[], []];
+  const stores = removed.map((events) => new LeaseStore((id) => events.push(id)));
+  stores[0].grant(7n, 2n, 1000n);
+  stores[1].grant(7n, 2n, 1000n);
+  assert.equal(stores[0].renew(7n, 2999n), 2n);
+  assert.equal(stores[1].renew(7n, 3000n), 0n);
+  const command = { kind: "leaseExpire", id: "7", deadline: "4999", now: "4999" };
+  const decoded = decodeInternalRequest(encodeInternalRequest({ command }));
+  assert.equal(decoded.entry.command.kind, "leaseRevoke");
+  stores[0].expire(7n);
+  stores[1].revoke(BigInt(decoded.entry.command.id));
+  assert.deepEqual(removed, [[7n], [7n]]);
+  assert.equal(stores[0].count, stores[1].count);
+});
+
+test("transaction limits are checked at ingress and do not change committed results", () => {
+  const request = { success: ["a", "b"].map((key) => ({ request_put: { key: b(key), value: b(key) } })) };
+  assert.throws(() => validateTxn(request, 1), /too many operations/);
+  validateTxn(request, 2);
+  const states = [new EtcdState(1), new EtcdState(128)];
+  for (const state of states) state.apply({ command: { kind: "txn", request } });
+  assert.deepEqual(states[0].snapshot().mvcc, states[1].snapshot().mvcc);
+  assert.equal(states[0].mvcc.keyCount, 2);
+});
+
+test("indexed ranges and revisions survive deletion, compaction and restore", async () => {
+  const store = new MvccStore(undefined, 128, true, { batchLimit: 1000 });
+  const keys = [Buffer.from([0, 255]), b("a"), b("a\0"), b("b"), Buffer.from([255])];
+  for (const key of [...keys].reverse()) store.put({ key, value: key });
+  const original = store.revision;
+  store.delete({ key: b("a") });
+  store.put({ key: b("a"), value: b("new") });
+  const all = { key: Buffer.from([0]), range_end: Buffer.from([0]) };
+  assert.deepEqual(store.range(all).kvs.map((kv) => kv.key), keys);
+  assert.equal(store.range({ key: b("a"), revision: original.toString() }).kvs[0].value.toString(), "a");
+  assert.deepEqual(store.range({ key: b("a"), range_end: b("b") }).kvs.map((kv) => kv.key), [b("a"), b("a\0")]);
+  store.compact(original);
+  await store.waitCompaction();
+  const restored = new MvccStore();
+  restored.restore(store.snapshot());
+  assert.deepEqual(restored.range(all).kvs, store.range(all).kvs);
+  assert.deepEqual(restored.replay(original + 1n), store.replay(original + 1n));
+  assert.equal(restored.replay(restored.revision + 1n).length, 0);
+  store.stopCompaction();
+  restored.stopCompaction();
+});
+
+test("stale WAL temporary files are recovered at startup", () => {
+  const directory = fs.mkdtempSync(join(tmpdir(), "etcd-stale-wal-"));
+  const identity = identityFor({});
+  let wal;
+  try {
+    const temp = join(directory, "0000000000000000-0000000000000000.wal.tmp");
+    fs.writeFileSync(temp, "interrupted");
+    wal = new EtcdWal(directory, identity);
+    assert.equal(fs.existsSync(temp), false);
+    wal.close();
+    wal = new EtcdWal(directory, identity);
+    assert.equal(wal.hard.term, 0);
+  } finally { wal?.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a locked WAL temporary file is left in place", () => {
+  const directory = fs.mkdtempSync(join(tmpdir(), "etcd-locked-wal-"));
+  const temp = join(directory, "0000000000000000-0000000000000000.wal.tmp");
+  let fd = fs.openSync(temp, "wx+");
+  let wal;
+  try {
+    nativeBindings().lock(fd);
+    assert.throws(() => new EtcdWal(directory, identityFor({})), { code: "ELOCKED" });
+    assert.equal(fs.existsSync(temp), true);
+    fs.closeSync(fd);
+    fd = -1;
+    wal = new EtcdWal(directory, identityFor({}));
+    assert.equal(fs.existsSync(temp), false);
+  } finally {
+    if (fd >= 0) fs.closeSync(fd);
+    wal?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("partial WAL writes and fsync failures require recovery before further writes", () => {
+  for (const fault of ["write", "sync"]) {
+    const directory = fs.mkdtempSync(join(tmpdir(), "etcd-failed-wal-"));
+    const identity = identityFor({});
+    const hard = { term: 1, votedFor: null, commitIndex: 1 };
+    const entry = (index) => ({ type: 0, term: 1, index, data: b(String(index)) });
+    let wal;
+    const write = fs.writeSync, sync = fs.fsyncSync;
+    try {
+      wal = new EtcdWal(directory, identity);
+      wal.save(hard, 1, [entry(1)]);
+      const fd = wal.fd;
+      let writes = 0;
+      const full = () => Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      if (fault === "write") {
+        fs.writeSync = function (target, data, offset, length, position) {
+          if (target !== fd) return write.apply(this, arguments);
+          if (writes++ === 0) return write(target, data, offset, Math.min(5, length), position);
+          throw full();
+        };
+      } else {
+        fs.fsyncSync = function (target) { if (target === fd) throw full(); return sync(target); };
+      }
+      syncBuiltinESMExports();
+      assert.throws(() => wal.save({ ...hard, commitIndex: 2 }, 2, [entry(2)]), /disk full/);
+      fs.writeSync = write;
+      fs.fsyncSync = sync;
+      syncBuiltinESMExports();
+      assert.throws(() => wal.save(hard), /unavailable/);
+      wal.close();
+      wal = new EtcdWal(directory, identity);
+      assert.equal(wal.records[0].index, 1);
+      wal.save({ ...hard, commitIndex: 3 }, 3, [entry(3)]);
+      wal.close();
+      wal = new EtcdWal(directory, identity);
+      assert.equal(wal.hard.commitIndex, 3);
+      assert.equal(wal.records.at(-1).index, 3);
+    } finally {
+      fs.writeSync = write;
+      fs.fsyncSync = sync;
+      syncBuiltinESMExports();
+      wal?.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a storage failure stops the member and permits a clean restart", { timeout: 20000 }, async () => {
+  const instance = await native({ heartbeatMs: 30, electionMinMs: 150, electionMaxMs: 300 });
+  let restarted;
+  try {
+    await instance.client.put("/before", "safe");
+    const raft = instance.server.raft;
+    let failures = 0;
+    raft.onFatal(() => failures++);
+    raft.storage.hardState = () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); };
+    await assert.rejects(raft.execute({ kind: "apply", entry: {
+      command: { kind: "put", request: { key: b("/uncertain"), value: b("value") } },
+    } }), /storage failure/);
+    assert.equal(failures, 1);
+    assert.equal(raft.isAvailable, false);
+    await instance.server.close();
+    restarted = createEtcdServer({ dataDir: join(instance.directory, "data"), listenClientUrls: [instance.endpoint],
+      listenPeerUrl: instance.peer, heartbeatMs: 30, electionMinMs: 150, electionMaxMs: 300 });
+    await restarted.start();
+    await restarted.waitForReady();
+    assert.equal((await instance.client.get("/before")).toString(), "safe");
+  } finally { await restarted?.close(); await instance.close(); }
+});
+
+test("a failed backend checkpoint stops the member and replays its WAL", { timeout: 20000 }, async () => {
+  const instance = await native({ heartbeatMs: 30, electionMinMs: 150, electionMaxMs: 300,
+    backendBatchIntervalMs: 50, backendBatchLimit: 10000 });
+  let restarted;
+  try {
+    const raft = instance.server.raft;
+    const failure = new Promise((resolve) => raft.onFatal(resolve));
+    raft.storage.checkpoint = () => { throw new Error("checkpoint failed"); };
+    await raft.execute({ kind: "apply", entry: {
+      command: { kind: "put", request: { key: b("/checkpoint"), value: b("durable") } },
+    } });
+    assert.match((await failure).message, /checkpoint failed/);
+    assert.equal(raft.isAvailable, false);
+    await instance.server.close();
+    restarted = createEtcdServer({ dataDir: join(instance.directory, "data"), listenClientUrls: [instance.endpoint],
+      listenPeerUrl: instance.peer, heartbeatMs: 30, electionMinMs: 150, electionMaxMs: 300 });
+    await restarted.start();
+    await restarted.waitForReady();
+    assert.equal((await instance.client.get("/checkpoint")).toString(), "durable");
+  } finally { await restarted?.close(); await instance.close(); }
+});
+
+test("expired simple tokens are removed without another request", async () => {
+  const auth = new AuthStore();
+  auth.apply({ kind: "userAdd", name: "root", password: "hash", noPassword: false });
+  auth.apply({ kind: "userGrantRole", user: "root", role: "root" });
+  auth.apply({ kind: "enable" });
+  const tokens = new SimpleTokenStore(20);
+  try {
+    tokens.assign("root", tokens.prefix(), 1, auth);
+    assert.equal(tokens.tokens.size, 1);
+    await delay(80);
+    assert.equal(tokens.tokens.size, 0);
+  } finally { tokens.clear(); }
+});
+
+test("keepalive accepts ongoing response data and rejects idle ping floods", () => {
+  const listener = new EventEmitter();
+  enforceKeepalive({ http2Servers: new Map([[listener, {}]]) }, 1000, true);
+  const session = new EventEmitter();
+  session.socket = { bytesWritten: 0 };
+  let goaways = 0;
+  session.goaway = () => goaways++;
+  session.destroy = () => {};
+  listener.emit("session", session);
+  const stream = new EventEmitter();
+  Object.assign(stream, { session, respond() {}, write() {}, end() {} });
+  listener.emit("stream", stream, { "content-type": "application/grpc" });
+  for (let i = 0; i < 8; i++) {
+    session.socket.bytesWritten += 1024;
+    session.emit("ping");
+  }
+  assert.equal(goaways, 0);
+  for (let i = 0; i < 3; i++) {
+    session.socket.bytesWritten += 17;
+    session.emit("ping");
+  }
+  assert.equal(goaways, 1);
+  stream.emit("close");
+});
+
+test("reads fail over from a hung endpoint without retrying uncertain writes", { timeout: 15000 }, async () => {
+  const instance = await native({ heartbeatMs: 30, electionMinMs: 150, electionMaxMs: 300 });
+  const hung = new grpc.Server();
+  const slow = new grpc.Server();
+  const kv = services().KV;
+  let puts = 0, ranges = 0;
+  hung.addService({ Range: kv.Range, Put: kv.Put }, { Range: () => { ranges++; }, Put: () => { puts++; } });
+  slow.addService({ Range: kv.Range }, { Range: (_call, callback) => {
+    setTimeout(() => callback(null, { kvs: [{ key: b("/slow"), value: b("value") }] }), 350);
+  } });
+  const port = await new Promise((resolve, reject) => hung.bindAsync("127.0.0.1:0",
+    grpc.ServerCredentials.createInsecure(), (error, value) => error ? reject(error) : resolve(value)));
+  const slowPort = await new Promise((resolve, reject) => slow.bindAsync("127.0.0.1:0",
+    grpc.ServerCredentials.createInsecure(), (error, value) => error ? reject(error) : resolve(value)));
+  const clients = [];
+  try {
+    await instance.client.put("/known", "value");
+    const client = new EtcdClient({ endpoints: [url(port), instance.endpoint], timeoutMs: 1500, connectTimeoutMs: 400 });
+    clients.push(client);
+    assert.equal((await client.get("/known")).toString(), "value");
+    assert.equal(ranges, 1);
+    const writer = new EtcdClient({ endpoints: [url(port), instance.endpoint], timeoutMs: 250, connectTimeoutMs: 200 });
+    clients.push(writer);
+    await assert.rejects(writer.put("/uncertain", "value"), (error) => error.code === 4);
+    assert.equal(puts, 1);
+    assert.equal(await instance.client.get("/uncertain"), undefined);
+    const delayed = new EtcdClient({ endpoints: [url(port), url(slowPort)], timeoutMs: 1200, connectTimeoutMs: 150 });
+    clients.push(delayed);
+    assert.equal((await delayed.get("/slow")).toString(), "value");
+    const [unused] = await ports(1);
+    const connecting = new EtcdClient({ endpoints: [url(unused), instance.endpoint], timeoutMs: 800, connectTimeoutMs: 1000 });
+    clients.push(connecting);
+    assert.equal((await connecting.get("/known")).toString(), "value");
+  } finally {
+    for (const client of clients) client.close();
+    hung.forceShutdown(); slow.forceShutdown(); await instance.close();
+  }
+});
+
+test("a session signals loss when renewals cannot reach a server", { timeout: 5000 }, async () => {
+  let rotations = 0;
+  const client = {
+    grantLease: async () => ({ id: "1", ttl: "1", keepAlive: async () => {} }),
+    transport: { isClosed: false, rotate: () => rotations++ },
+    keepAliveOnce: async () => { throw new Error("unavailable"); },
+  };
+  const { Lease } = await import("../dist/index.js");
+  client.grantLease = async () => new Lease(client, "1", "1");
+  const session = await Session.create(client, 1);
+  await Promise.race([
+    new Promise((resolve) => session.signal.addEventListener("abort", resolve, { once: true })),
+    delay(3000).then(() => { throw new Error("Session did not expire"); }),
+  ]);
+  assert.ok(rotations > 0);
+  assert.equal(session.signal.aborted, true);
+});
+
+test("established watches survive token expiry and still enforce revoked permissions", { timeout: 20000 }, async () => {
+  const instance = await native({ heartbeatMs: 30, electionMinMs: 150, electionMaxMs: 300,
+    authToken: { type: "simple", ttlSeconds: 2 }, bcryptCost: 4 });
+  const root = new EtcdClient({ endpoints: [instance.endpoint], username: "root", password: "root-password" });
+  let watch, user;
+  try {
+    const auth = instance.client.auth;
+    await auth.addUser("root", "root-password");
+    await auth.grantRole("root", "root");
+    await auth.addUser("app", "app-password");
+    await auth.addRole("reader");
+    await auth.grantPermission("reader", { permType: "READ", key: b("/key") });
+    await auth.grantRole("app", "reader");
+    await auth.enable();
+    const { token } = await instance.client.auth.authenticate("app", "app-password");
+    user = new EtcdClient({ endpoints: [instance.endpoint], token });
+    await assert.rejects(user.auth.changePassword("app", "new-password"), (error) => error.code === 7);
+    watch = await user.bidiStream("Watch", "Watch", { timeoutMs: 10000 });
+    const replies = watch[Symbol.asyncIterator]();
+    watch.write({ create_request: { key: b("/key") } });
+    assert.equal((await replies.next()).value.created, true);
+    await delay(2200);
+    await assert.rejects(user.get("/key"), (error) => error.code === 16);
+    await root.put("/key", "still watched");
+    assert.equal((await replies.next()).value.events[0].kv.value.toString(), "still watched");
+    await root.auth.revokePermission("reader", "/key");
+    const cancelled = (await replies.next()).value;
+    assert.equal(cancelled.canceled, true);
+    assert.match(cancelled.cancel_reason, /permission denied/);
+  } finally { watch?.cancel(); user?.close(); root.close(); await instance.close(); }
+});

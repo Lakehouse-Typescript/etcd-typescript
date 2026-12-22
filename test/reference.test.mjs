@@ -150,7 +150,7 @@ test("backend quota alarms cap writes and can be disarmed", () => pair(async (a,
     const { alarms } = await client.maintenance.alarms();
     assert.equal(alarms.length, 1);
     assert.equal(alarms[0].alarm, "NOSPACE");
-    assert.deepEqual((await client.maintenance.status()).errors, [`memberID:${alarms[0].memberID} alarm:NOSPACE`]);
+    assert.deepEqual((await client.maintenance.status()).errors, [`memberID:${alarms[0].memberID}  alarm:NOSPACE`]);
     await assert.rejects(client.put("/quota", "blocked"), { code: grpc.status.RESOURCE_EXHAUSTED });
     assert.equal((await client.get("/quota")).toString(), "small");
     await client.delete("/quota");

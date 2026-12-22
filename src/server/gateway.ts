@@ -279,7 +279,7 @@ export class Gateway {
       ];
       response.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
       response.end(metrics.map(([name, value]) => "# TYPE " + name.split("{", 1)[0] + " gauge\n" + name + " " + value + "\n").join("") +
-        this.router.metrics.render(raft.state));
+        this.router.metrics.render(raft.state, raft));
       return;
     }
     if (request.method === "GET" && path === "/health") {

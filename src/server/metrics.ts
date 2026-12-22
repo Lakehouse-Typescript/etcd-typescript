@@ -1,5 +1,6 @@
 import { Histogram } from "../core/metrics.js";
 import type { EtcdState } from "../core/state.js";
+import type { Raft } from "../raft/node.js";
 import { getHeapSpaceStatistics } from "node:v8";
 
 type GrpcType = "unary" | "server_stream" | "client_stream" | "bidi_stream";
@@ -82,7 +83,7 @@ export class ServerMetrics {
     };
   }
 
-  render(state: EtcdState): string {
+  render(state: EtcdState, raft?: Raft): string {
     const mvcc = state.mvcc, counts = mvcc.metrics, leases = state.leases.metrics;
     const counters: Array<[string, number]> = [
       ["etcd_mvcc_range_total", counts.ranges], ["etcd_mvcc_put_total", counts.puts],
@@ -104,6 +105,17 @@ export class ServerMetrics {
     ];
     let output = counters.map(([name, value]) => scalar(name, "counter", value)).join("") +
       gauges.map(([name, value]) => scalar(name, "gauge", value)).join("") + histogram("etcd_debugging_lease_ttl_total", leases.ttl);
+    if (raft) {
+      const disk = raft.diskMetrics;
+      output += histogram("etcd_disk_wal_fsync_duration_seconds", disk.walFsync) +
+        histogram("etcd_disk_backend_commit_duration_seconds", disk.backendCommit) +
+        scalar("etcd_server_leader_changes_seen_total", "counter", raft.metrics.leaderChanges) +
+        scalar("etcd_server_proposals_failed_total", "counter", raft.metrics.proposalsFailed) +
+        scalar("etcd_server_proposals_committed_total", "gauge", raft.commitIndex) +
+        scalar("etcd_server_proposals_applied_total", "gauge", raft.appliedIndex) +
+        scalar("etcd_server_has_leader", "gauge", raft.leaderId ? 1 : 0) +
+        scalar("etcd_server_is_leader", "gauge", raft.isLeader ? 1 : 0);
+    }
     const cpu = process.cpuUsage(), memory = process.memoryUsage();
     output += [
       ["process_cpu_user_seconds_total", cpu.user / 1e6], ["process_cpu_system_seconds_total", cpu.system / 1e6],

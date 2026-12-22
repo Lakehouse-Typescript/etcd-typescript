@@ -1,14 +1,14 @@
-import { createRequire } from "node:module";
-import { closeSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, readdirSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { crc32c } from "../core/hash.js";
+import { Histogram } from "../core/metrics.js";
+import { nativeBindings } from "../core/native.js";
 import { decodeConfState, encodeConfState, type RaftConfState, type RaftWireEntry } from "../raft/codec.js";
 import { decodeRaftEntry, encodeRaftEntry } from "../raft/codec.js";
 import { encodeBytes, encodeVarints, readFields, wireBytes, wireNumber } from "../protocol/wire.js";
 import type { HardState, NodeIdentity } from "../raft/types.js";
 
-const require = createRequire(import.meta.url);
-const native = require("../../build/Release/etcd_lock.node") as { lock(fd: number): void };
+const native = nativeBindings();
 const SEGMENT_SIZE = 64_000_000;
 const NAME = /^([0-9a-f]{16})-([0-9a-f]{16})\.wal$/;
 const hex = (n: number): string => BigInt(n).toString(16).padStart(16, "0");
@@ -17,6 +17,44 @@ const safe = (n: bigint): number => {
   if (!Number.isSafeInteger(value)) throw new Error("WAL index exceeds the supported integer range");
   return value;
 };
+
+function sameFile(fd: number, path: string): boolean {
+  const opened = fstatSync(fd);
+  try {
+    const current = statSync(path);
+    return opened.dev === current.dev && opened.ino === current.ino;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function openSegmentTemp(path: string): number {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd: number;
+    try { fd = openSync(path, "wx+", 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let stale: number;
+      try { stale = openSync(path, "r+"); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      try {
+        native.lock(stale);
+        if (sameFile(stale, path)) unlinkSync(path);
+      } finally { closeSync(stale); }
+      continue;
+    }
+    try {
+      native.lock(fd);
+      if (!sameFile(fd, path)) throw new Error("WAL segment creation was interrupted");
+      return fd;
+    } catch (error) { closeSync(fd); throw error; }
+  }
+  throw new Error("Cannot create WAL segment");
+}
 
 export function syncDirectory(path: string, unsafeNoFsync = false): void {
   if (unsafeNoFsync) return;
@@ -105,12 +143,14 @@ export function storedWalIdentity(directory: string): Pick<NodeIdentity, "member
 
 // The record framing, rolling CRC and segment names match etcd's WAL.
 export class EtcdWal {
+  readonly fsyncDuration = new Histogram(Array.from({ length: 14 }, (_, i) => 0.001 * 2 ** i));
   private readonly files: Array<{ fd: number; index: number }> = [];
   private readonly entries = new Map<number, RaftWireEntry>();
   private lastEntryIndex = 0;
   private fd = -1;
   private offset = 0;
   private crc = 0;
+  private failed = false;
   private sequence = 0;
   private metadata: Buffer;
   private state: HardState = { term: 0, votedFor: null, commitIndex: 0 };
@@ -238,14 +278,22 @@ export class EtcdWal {
     this.offset += frame.length;
   }
 
+  private sync(): void {
+    if (this.unsafeNoFsync) return;
+    const started = performance.now();
+    try { fsyncSync(this.fd); }
+    finally { this.fsyncDuration.observe((performance.now() - started) / 1000); }
+  }
+
   private createSegment(index: number, snapshot: WalSnapshot | undefined, suffix: RaftWireEntry[], hard: HardState, initial = false): void {
     const sequence = initial ? 0 : this.sequence + 1;
     const path = join(this.directory, `${hex(sequence)}-${hex(index)}.wal`), temp = path + ".tmp";
     const oldFd = this.fd, oldOffset = this.offset, oldCrc = this.crc;
-    const fd = openSync(temp, "wx+", 0o600);
+    const fd = openSegmentTemp(temp);
     this.files.push({ fd, index });
     try {
-      native.lock(fd);
+      try { statSync(path); throw new Error("WAL segment already exists"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       this.fd = fd; this.offset = 0;
       this.record(4, Buffer.alloc(0));
       this.record(1, this.metadata);
@@ -256,33 +304,47 @@ export class EtcdWal {
       }
       for (const entry of suffix) this.record(2, encodeRaftEntry(entry));
       if (hard.term || hard.commitIndex || hard.votedFor) this.record(3, hardBytes(hard));
-      if (!this.unsafeNoFsync) fsyncSync(fd);
+      this.sync();
       renameSync(temp, path);
       syncDirectory(this.directory, this.unsafeNoFsync);
       this.sequence = sequence;
     } catch (error) {
       this.fd = oldFd; this.offset = oldOffset; this.crc = oldCrc;
-      this.files.pop(); closeSync(fd);
-      try { unlinkSync(temp); } catch { /* The segment was already renamed. */ }
+      this.files.pop();
+      try { if (sameFile(fd, temp)) unlinkSync(temp); } catch { /* Recovery can remove a leftover temporary file. */ }
+      closeSync(fd);
       throw error;
     }
   }
 
   save(hard: HardState, from?: number, entries: RaftWireEntry[] = []): void {
-    if (from !== undefined) {
-      this.truncateFrom(from);
-      for (const entry of entries) { this.record(2, encodeRaftEntry(entry)); this.addEntry(entry); }
-    }
-    this.record(3, hardBytes(hard));
-    if (!this.unsafeNoFsync) fsyncSync(this.fd);
-    this.state = { ...hard };
-    if (this.offset >= SEGMENT_SIZE) {
-      const last = this.records.at(-1)?.index ?? this.snapshot.index;
-      this.createSegment(last + 1, undefined, [], hard);
+    if (this.failed) throw new Error("WAL is unavailable after a write failure");
+    try {
+      if (from !== undefined) {
+        this.truncateFrom(from);
+        for (const entry of entries) { this.record(2, encodeRaftEntry(entry)); this.addEntry(entry); }
+      }
+      this.record(3, hardBytes(hard));
+      this.sync();
+      this.state = { ...hard };
+      if (this.offset >= SEGMENT_SIZE) {
+        const last = this.records.at(-1)?.index ?? this.snapshot.index;
+        this.createSegment(last + 1, undefined, [], hard);
+      }
+    } catch (error) {
+      // The file or checksum may have advanced only partly. Further writes require recovery.
+      this.failed = true;
+      throw error;
     }
   }
 
   saveSnapshot(snapshot: WalSnapshot, hard: HardState, keepSuffix: boolean): void {
+    if (this.failed) throw new Error("WAL is unavailable after a write failure");
+    try { this.writeSnapshot(snapshot, hard, keepSuffix); }
+    catch (error) { this.failed = true; throw error; }
+  }
+
+  private writeSnapshot(snapshot: WalSnapshot, hard: HardState, keepSuffix: boolean): void {
     const suffix = keepSuffix ? this.records.filter((entry) => entry.index > snapshot.index) : [];
     this.createSegment(snapshot.index, snapshot, suffix, hard);
     this.entries.clear();

@@ -1,4 +1,5 @@
 import type * as grpc from "@grpc/grpc-js";
+import type { AuthIdentity } from "../core/auth.js";
 import { inRange, int64 } from "../core/bytes.js";
 import { EtcdError, RpcCode } from "../core/errors.js";
 import type { WatchEvent } from "../core/messages.js";
@@ -17,6 +18,7 @@ interface Watcher {
   startRevision: bigint;
   fragment: boolean;
   filters: Set<string>;
+  identity?: AuthIdentity;
 }
 
 export function streamError(error: unknown): Error & { code: number; details: string } {
@@ -113,8 +115,9 @@ export class WatchStream {
         rejected("etcdserver: mvcc: required revision has been compacted");
         return;
       }
+      let identity: AuthIdentity | undefined;
       try {
-        const identity = await this.router.authorize(this.context);
+        identity = await this.router.authorize(this.context);
         this.router.raft.state.auth.requireRange(identity, key, end, false);
       } catch (error) {
         const detail = error instanceof EtcdError ? error.message : "etcdserver: permission denied";
@@ -139,6 +142,7 @@ export class WatchStream {
       if (this.closed) return;
       const watch: Watcher = {
         id: id.toString(), key, ...(end ? { end } : {}),
+        ...(identity ? { identity } : {}),
         next: revision > 0n ? revision : this.router.raft.state.mvcc.revision + 1n,
         previous: Boolean(r.prev_kv), progress: Boolean(r.progress_notify), fragment: Boolean(r.fragment),
         notify: true, startRevision: revision,
@@ -166,8 +170,10 @@ export class WatchStream {
   private pumpWatch(watch: Watcher): void {
     const store = this.router.raft.state.mvcc;
     try {
-      const identity = this.router.identity(this.context);
-      this.router.raft.state.auth.requireRange(identity, watch.key, watch.end, false);
+      const auth = this.router.raft.state.auth;
+      // An established watch keeps its authenticated user while permissions are rechecked.
+      const identity = watch.identity ? { ...watch.identity, revision: auth.revision } : undefined;
+      auth.requireRange(identity, watch.key, watch.end, false);
       if (watch.next < store.compactRevision) {
         this.removeWatch(watch.id);
         this.send({ header: this.router.header(), watch_id: watch.id, canceled: true, compact_revision: store.compactRevision.toString() });

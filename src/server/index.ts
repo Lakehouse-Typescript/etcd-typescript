@@ -284,6 +284,14 @@ export class EtcdServer {
         new GatewayServer(address, router, clientTls, true, undefined, undefined, options.socketReusePort)));
       this.splitClientHttp = clientHttpUrls.length > 0;
       this.listenClients = clients.map(clientUrl);
+      this.raft.onFatal(() => {
+        this.closing = true;
+        queueMicrotask(() => {
+          void this.stopResources().catch((error: unknown) => {
+            this.log("server.stop_failed", { error: error instanceof Error ? error.message : String(error) });
+          });
+        });
+      });
     } catch (error) {
       this.raft.close();
       throw error;

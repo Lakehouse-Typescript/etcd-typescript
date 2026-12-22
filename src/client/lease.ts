@@ -26,14 +26,21 @@ export class Lease {
 
   private async maintain(signal: AbortSignal): Promise<void> {
     let ttl = this.ttlSeconds;
+    let deadline = Date.now() + Number(ttl) * 1000;
     while (!signal.aborted) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
       try {
-        ttl = int64(await this.client.keepAliveOnce(this.id, { signal }));
+        ttl = int64(await this.client.keepAliveOnce(this.id, {
+          signal, timeoutMs: Math.max(1, Math.min(remaining, Math.ceil(Number(ttl) * 1000 / 3))),
+        }));
         if (ttl <= 0n) return;
+        deadline = Date.now() + Number(ttl) * 1000;
         await delay(Math.max(100, Math.min(Number(ttl) * 1000 / 3, 2_147_483_647)), undefined, { signal, ref: false });
       } catch {
         if (signal.aborted || this.client.transport.isClosed) return;
-        try { await delay(500, undefined, { signal, ref: false }); } catch { return; }
+        this.client.transport.rotate();
+        try { await delay(Math.max(1, Math.min(500, deadline - Date.now())), undefined, { signal, ref: false }); } catch { return; }
       }
     }
   }

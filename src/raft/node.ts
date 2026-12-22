@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { EtcdError, RpcCode } from "../core/errors.js";
 import { EtcdState } from "../core/state.js";
 import { DEFAULT_BACKEND_QUOTA_BYTES } from "../core/quota.js";
+import type { Histogram } from "../core/metrics.js";
 import { tokenProvider, type AuthTokenOptions, type TokenProvider } from "../core/tokens.js";
 import { encodeInternalRequest } from "./requests.js";
 import { RaftStorage } from "./storage.js";
@@ -109,6 +110,7 @@ export function exceedsRequestLimit(applied: number, committed: number, priority
 }
 
 export class Raft {
+  readonly metrics = { leaderChanges: 0, proposalsFailed: 0 };
   readonly state: EtcdState;
   readonly initialized: boolean;
   readonly maxRequestBytes: number;
@@ -152,13 +154,14 @@ export class Raft {
   private lastContact = 0;
   private electionEpoch = 0;
   private leaderSince = 0;
+  private lastLeaderSeen: string | null = null;
   private promotedTerm = 0;
   private readonly lastAck = new Map<string, number>();
   private readonly activeSince = new Map<string, number>();
   private readonly next = new Map<string, number>();
   private readonly matched = new Map<string, number>();
   private readonly replicating = new Set<string>();
-  private readonly expiring = new Set<string>();
+  private readonly expiring = new Map<string, number>();
   private readonly leaseCheckpoints = new Map<string, number>();
   private readonly leaseCheckpointInterval: number;
   private checkpointingLeases = false;
@@ -236,7 +239,7 @@ export class Raft {
       const size = this.storage.size();
       if (defragThreshold) {
         if (persisted.snapshot && size.total - size.used >= defragThreshold * 1024 * 1024) {
-          this.storage.defragment(persisted.snapshot);
+          this.persist(() => this.storage.defragment(persisted.snapshot!));
           this.log("storage.bootstrap_defragmented", { before: size.total, after: this.storage.size().total });
         } else {
           this.log("storage.bootstrap_skipped", { "current-db-size-bytes": size.total,
@@ -255,7 +258,7 @@ export class Raft {
         const members = [...this.config.members].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
         this.entries = members.map((member, i) => ({ index: i + 1, term: 1, value: { kind: "noop" }, wire: bootstrapWire(member) }));
         this.hard = { term: 1, votedFor: null, commitIndex: members.length };
-        this.storage.replace(1, this.entries, this.hard);
+        this.persist(() => this.storage.replace(1, this.entries, this.hard));
       }
       if (this.snap) {
         this.state.restore(this.snap.state);
@@ -294,7 +297,7 @@ export class Raft {
     }
     if (entries.length) {
       const hard = { ...this.hard, commitIndex: from + entries.length - 1 };
-      this.storage.replace(from, entries, hard);
+      this.persist(() => this.storage.replace(from, entries, hard));
       this.entries = [...this.entries.filter((entry) => entry.index < from), ...entries];
       this.hard = hard;
       this.applyCommitted();
@@ -305,6 +308,7 @@ export class Raft {
   get currentTerm(): number { return this.hard.term; }
   get leaderId(): string | null { return this.leader; }
   get isLeader(): boolean { return this.role === "leader"; }
+  get isAvailable(): boolean { return !this.stopped && !this.fatal; }
   get isLearner(): boolean { return this.member(this.id)?.learner ?? false; }
   get electionTimeoutMs(): number { return this.electionMin; }
   get commitIndex(): number { return this.hard.commitIndex; }
@@ -326,14 +330,56 @@ export class Raft {
       applied: this.appliedIndex, progress, leadtransferee: "0" };
   }
   storageSize(): { total: number; used: number } { return this.storage.size(); }
+  get diskMetrics(): { walFsync: Histogram; backendCommit: Histogram } {
+    return { walFsync: this.storage.fsyncDuration, backendCommit: this.storage.commitDuration };
+  }
   quotaSize(): number { return this.storage.size().total; }
   defragment(): void {
-    this.storage.defragment(this.currentSnapshot());
+    this.persist(() => this.storage.defragment(this.currentSnapshot()));
   }
   exportSnapshot(): Snapshot { return this.currentSnapshot(); }
   onApplied(listener: () => void): () => void {
     this.events.on("applied", listener);
     return () => { this.events.off("applied", listener); };
+  }
+  onFatal(listener: (error: unknown) => void): () => void {
+    this.events.on("fatal", listener);
+    return () => { this.events.off("fatal", listener); };
+  }
+
+  private failMember(error: unknown, event: string): void {
+    if (this.fatal) return;
+    this.fatal = true;
+    this.role = "follower";
+    this.leader = null;
+    this.expiring.clear();
+    if (this.electionTimer) clearTimeout(this.electionTimer);
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.expiryTimer) clearInterval(this.expiryTimer);
+    if (this.versionTimer) clearInterval(this.versionTimer);
+    if (this.downgradeTimer) clearInterval(this.downgradeTimer);
+    if (this.peerProbeTimer) clearInterval(this.peerProbeTimer);
+    if (this.backendTimer) clearTimeout(this.backendTimer);
+    this.peerProbeController.abort();
+    const unavailable = new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable");
+    for (const pending of [...this.pending.values(), ...this.pendingRequests.values()]) {
+      clearTimeout(pending.timer);
+      this.metrics.proposalsFailed++;
+      pending.reject(unavailable);
+    }
+    this.pending.clear();
+    this.pendingRequests.clear();
+    this.log(event, { error: error instanceof Error ? error.message : String(error) });
+    this.events.emit("fatal", error);
+  }
+
+  private persist<T>(operation: () => T): T {
+    if (this.fatal) throw new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable");
+    try { return operation(); }
+    catch (error) {
+      this.failMember(error, "storage.write_failed");
+      throw new EtcdError(RpcCode.Unavailable, "etcdserver: storage failure, restart required");
+    }
   }
 
   private entryAt(index: number): LogEntry | undefined {
@@ -351,7 +397,7 @@ export class Raft {
   private quorum(ids: Set<string>): boolean { return this.voters().filter((m) => ids.has(m.id)).length > this.voters().length / 2; }
 
   start(): void {
-    if (this.stopped) throw new Error("Raft is closed");
+    if (!this.isAvailable) throw new Error("Raft is unavailable");
     this.storage.startPurge((error) => this.log("storage.purge_failed", { error: String(error) }));
     this.resetElection();
     this.initialElectionDeadline = Date.now() + 5000;
@@ -375,12 +421,21 @@ export class Raft {
       if (!this.isLeader || this.state.alarms().some((alarm) => alarm.alarm === "CORRUPT")) return;
       const now = BigInt(Date.now());
       for (const lease of this.state.leases.due(now)) {
-        const key = lease.id + ":" + lease.deadline;
-        if (this.expiring.has(key)) continue;
-        this.expiring.add(key);
-        void this.propose({ kind: "command", entry: { command: {
-          kind: "leaseExpire", ...lease, now: now.toString(),
-        } } }).catch(() => {}).finally(() => this.expiring.delete(key));
+        if (this.expiring.has(lease.id)) continue;
+        const term = this.hard.term;
+        this.expiring.set(lease.id, term);
+        try {
+          void this.propose({ kind: "command", entry: { command: {
+            kind: "leaseExpire", ...lease, now: now.toString(),
+          } } }).then(() => {
+            if (this.expiring.get(lease.id) === term) this.expiring.delete(lease.id);
+          }, () => {
+            // A timed-out proposal can still commit. Keep renewals blocked until leadership changes.
+            if (!this.isLeader && this.expiring.get(lease.id) === term) this.expiring.delete(lease.id);
+          });
+        } catch {
+          if (!this.isLeader && this.expiring.get(lease.id) === term) this.expiring.delete(lease.id);
+        }
       }
       this.checkLeaseCheckpoints(Number(now));
     }, 250);
@@ -511,9 +566,16 @@ export class Raft {
   }
 
   private async finishLeaseRenewal(id: string, now: bigint, ttl: string): Promise<string> {
+    if (this.expiring.has(id)) return "0";
     if (ttl === "0" || !this.options.leaseCheckpoint || !this.state.leases.get(BigInt(id))?.checkpoint) return ttl;
     await this.propose({ kind: "checkpoint", id: "0", checkpoints: [{ id, remaining: "0" }] });
+    if (this.expiring.has(id)) return "0";
     return this.state.leases.renew(BigInt(id), now).toString();
+  }
+
+  private runElection(): void {
+    try { if (this.options.preVote === false) this.elect(); else this.preElect(); }
+    catch (error) { if (!this.fatal) throw error; }
   }
 
   private resetElection(): void {
@@ -522,7 +584,7 @@ export class Raft {
     if (this.stopped || this.fatal || this.isLeader || !this.canVote()) return;
     const ms = this.electionMin + Math.floor(Math.random() * (this.electionMax - this.electionMin));
     this.electionDeadline = Date.now() + ms;
-    this.electionTimer = setTimeout(() => this.options.preVote === false ? this.elect() : this.preElect(), ms);
+    this.electionTimer = setTimeout(() => this.runElection(), ms);
     this.electionTimer.unref();
   }
 
@@ -533,7 +595,7 @@ export class Raft {
     const remaining = Math.max(this.heartbeatMs, this.electionDeadline - Date.now() - advance);
     clearTimeout(this.electionTimer);
     this.electionDeadline = Date.now() + remaining;
-    this.electionTimer = setTimeout(() => this.options.preVote === false ? this.elect() : this.preElect(), remaining);
+    this.electionTimer = setTimeout(() => this.runElection(), remaining);
     this.electionTimer.unref();
   }
 
@@ -563,20 +625,30 @@ export class Raft {
     if (term > this.hard.term) {
       this.hard.term = term;
       this.hard.votedFor = null;
-      this.storage.hardState(this.hard);
+      this.persist(() => this.storage.hardState(this.hard));
     }
     if (this.role !== "follower") {
       this.leaseCheckpoints.clear();
+      this.expiring.clear();
       this.log("raft.follower", { term, leader });
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
+        this.metrics.proposalsFailed++;
         pending.reject(new NotLeaderError(leader));
       }
       this.pending.clear();
     }
     this.role = "follower";
     this.leader = leader;
+    this.observeLeader(leader);
     this.resetElection();
+  }
+
+  private observeLeader(leader: string | null): void {
+    if (leader && leader !== this.lastLeaderSeen) {
+      this.lastLeaderSeen = leader;
+      this.metrics.leaderChanges++;
+    }
   }
 
   private elect(transfer = false): void {
@@ -585,7 +657,7 @@ export class Raft {
     this.leader = null;
     this.hard.term++;
     this.hard.votedFor = this.id;
-    this.storage.hardState(this.hard);
+    this.persist(() => this.storage.hardState(this.hard));
     this.resetElection();
     const term = this.hard.term, votes = new Set([this.id]);
     this.log("raft.candidate", { term });
@@ -609,6 +681,7 @@ export class Raft {
     if (this.role !== "candidate") return;
     this.role = "leader";
     this.leader = this.id;
+    this.observeLeader(this.id);
     if (this.electionTimer) clearTimeout(this.electionTimer);
     this.next.clear();
     this.matched.clear();
@@ -636,7 +709,7 @@ export class Raft {
       (this.hard.votedFor === null || this.hard.votedFor === request.candidateId);
     if (granted) {
       this.hard.votedFor = request.candidateId;
-      this.storage.hardState(this.hard);
+      this.persist(() => this.storage.hardState(this.hard));
       this.resetElection();
     }
     return { term: this.hard.term, granted };
@@ -660,7 +733,7 @@ export class Raft {
     const next = Math.max(this.hard.commitIndex, Math.min(commit, this.lastIndex));
     if (!this.joining && next > this.hard.commitIndex) {
       this.hard.commitIndex = next;
-      this.storage.hardState(this.hard);
+      this.persist(() => this.storage.hardState(this.hard));
       this.applyCommitted();
     }
     return this.hard.term;
@@ -704,10 +777,10 @@ export class Raft {
       const offset = from - this.logBase - 1;
       this.entries.splice(offset, this.entries.length - offset, ...suffix);
       this.hard.commitIndex = newCommit;
-      this.storage.replace(from, suffix, this.hard);
+      this.persist(() => this.storage.replace(from, suffix, this.hard));
     } else if (newCommit !== this.hard.commitIndex) {
       this.hard.commitIndex = newCommit;
-      this.storage.hardState(this.hard);
+      this.persist(() => this.storage.hardState(this.hard));
     }
     this.applyCommitted();
     return { term: this.hard.term, success: true, nextIndex: request.previousIndex + request.entries.length + 1 };
@@ -723,7 +796,7 @@ export class Raft {
     validateConfig(snapshot.configuration);
     const keep = this.termAt(snapshot.index) === snapshot.term;
     this.hard.commitIndex = snapshot.index;
-    this.storage.saveSnapshot(snapshot, this.hard, keep);
+    this.persist(() => this.storage.saveSnapshot(snapshot, this.hard, keep));
     this.entries = keep ? this.entries.filter((e) => e.index > snapshot.index) : [];
     this.snap = snapshot;
     this.logBase = snapshot.index;
@@ -748,7 +821,7 @@ export class Raft {
     const internalIdentity = this.state.auth.enabled ? { name: "root", revision: this.state.auth.revision } : undefined;
     const entry: LogEntry = { index: this.lastIndex + 1, term: this.hard.term, value,
       wire: encodeLogValue(value, this.config, internalIdentity) };
-    this.storage.replace(entry.index, [entry], this.hard);
+    this.persist(() => this.storage.replace(entry.index, [entry], this.hard));
     this.entries.push(entry);
     this.matched.set(this.id, entry.index);
     let result: Promise<ProposalResult> | undefined;
@@ -756,14 +829,21 @@ export class Raft {
       result = new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pending.delete(entry.index);
+          this.metrics.proposalsFailed++;
           reject(new EtcdError(RpcCode.DeadlineExceeded, "etcdserver: request timed out"));
         }, this.timeout);
         timer.unref();
         this.pending.set(entry.index, { resolve, reject, timer });
       });
     }
-    this.advanceCommit();
-    this.replicateAll();
+    try {
+      this.advanceCommit();
+      this.replicateAll();
+    } catch (error) {
+      // A synchronous storage failure can reject the pending proposal before it is returned.
+      if (result) void result.catch(() => {});
+      throw error;
+    }
     return result;
   }
 
@@ -774,7 +854,7 @@ export class Raft {
     const first = this.lastIndex + 1;
     const entries = proposals.map((entry, i) => decodeLogEntry({ ...entry, index: first + i, term: this.hard.term }));
     this.log("raft.proposal_received", { count: entries.length, index: first, kinds: entries.map((entry) => entry.value.kind) });
-    this.storage.replace(first, entries, this.hard);
+    this.persist(() => this.storage.replace(first, entries, this.hard));
     for (const entry of entries) this.entries.push(entry);
     this.matched.set(this.id, this.lastIndex);
     this.advanceCommit();
@@ -787,6 +867,7 @@ export class Raft {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
+        this.metrics.proposalsFailed++;
         reject(new EtcdError(RpcCode.DeadlineExceeded, "etcdserver: request timed out"));
       }, this.timeout);
       timer.unref();
@@ -817,7 +898,7 @@ export class Raft {
       for (const [id, matched] of this.matched) if (matched >= index) ids.add(id);
       if (!this.quorum(ids)) continue;
       this.hard.commitIndex = index;
-      this.storage.hardState(this.hard);
+      this.persist(() => this.storage.hardState(this.hard));
       this.applyCommitted();
       this.replicateAll();
       break;
@@ -838,7 +919,10 @@ export class Raft {
           value = this.state.apply(entry.value.entry);
           const command = entry.value.entry.command;
           if (!error && command.kind === "leaseGrant") this.scheduleLeaseCheckpoint(command.id);
-          if (command.kind === "leaseRevoke" || command.kind === "leaseExpire") this.leaseCheckpoints.delete(command.id);
+          if (command.kind === "leaseRevoke" || command.kind === "leaseExpire") {
+            this.leaseCheckpoints.delete(command.id);
+            this.expiring.delete(command.id);
+          }
           if (command.kind === "auth") {
             if (command.command.kind === "disable") this.tokens.clear();
             if (command.command.kind === "userDelete" || command.command.kind === "userChangePassword") this.tokens.invalidateUser(command.command.name);
@@ -879,8 +963,7 @@ export class Raft {
         if (e instanceof EtcdError) error = e;
         else if (e instanceof RangeError) error = new EtcdError(RpcCode.InvalidArgument, e.message);
         else {
-          this.fatal = true;
-          this.log("raft.apply_failed", { index: entry.index, error: e instanceof Error ? e.message : "unknown error" });
+          this.failMember(e, "raft.apply_failed");
           throw e;
         }
       }
@@ -962,7 +1045,7 @@ export class Raft {
   private checkpoint(): void {
     if (this.backendTimer) clearTimeout(this.backendTimer);
     this.backendTimer = undefined;
-    if (this.applied > this.storage.checkpointed) this.storage.checkpoint(this.currentSnapshot());
+    if (this.applied > this.storage.checkpointed) this.persist(() => this.storage.checkpoint(this.currentSnapshot()));
     this.backendPending = 0;
   }
 
@@ -970,11 +1053,7 @@ export class Raft {
     if (!this.heartbeatTimer || this.stopped || this.backendTimer || this.applied <= this.storage.checkpointed) return;
     this.backendTimer = setTimeout(() => {
       try { this.checkpoint(); }
-      catch (error) {
-        this.fatal = true;
-        this.log("storage.checkpoint_failed", { error: error instanceof Error ? error.message : String(error) });
-        this.stepDown(this.hard.term);
-      }
+      catch (error) { if (!this.fatal) this.failMember(error, "storage.checkpoint_failed"); }
     }, this.backendBatchInterval);
     this.backendTimer.unref();
   }
@@ -985,7 +1064,7 @@ export class Raft {
     if (this.snap?.index === this.applied) return this.snap;
     if (!this.applied) throw new EtcdError(RpcCode.FailedPrecondition, "No committed state to snapshot");
     const snapshot = this.currentSnapshot();
-    this.storage.saveSnapshot(snapshot, this.hard, true);
+    this.persist(() => this.storage.saveSnapshot(snapshot, this.hard, true));
     this.checkpoint();
     const compactTo = Math.max(this.logBase, snapshot.index - this.snapshotCatchupEntries);
     this.logBaseTerm = this.termAt(compactTo)!;
@@ -1050,9 +1129,10 @@ export class Raft {
         this.advanceCommit();
         if (next > this.lastIndex && commitIndex >= this.hard.commitIndex) return;
       }
-    } catch {
+    } catch (error) {
       this.activeSince.delete(member.id);
-      this.log("raft.peer_unavailable", { memberId: member.id, term });
+      this.log("raft.peer_unavailable", { memberId: member.id, term,
+        error: error instanceof Error ? error.message : String(error) });
     } finally { this.replicating.delete(member.id); }
   }
 
@@ -1099,8 +1179,8 @@ export class Raft {
       if (!probed) return acknowledged;
       const health = this.peerHealth.get(id);
       const checked = health && now - health.last < PEER_PROBE_INTERVAL_MS * 4 ? health.since : Infinity;
-      // Successful Raft replies can precede the next periodic peer probe.
-      return Math.min(checked, this.isLeader ? acknowledged : Infinity);
+      if (checked === Infinity || this.isLeader && acknowledged === Infinity) return Infinity;
+      return this.isLeader ? Math.min(checked, acknowledged) : checked;
     };
     const active = (id: string) => connectedSince(id) !== Infinity;
     const connected = (member: Member) => member.id === this.id || connectedSince(member.id) <= now - RECONFIG_HEALTH_INTERVAL_MS;
@@ -1150,6 +1230,11 @@ export class Raft {
       if (operation.entry.command.kind === "leaseRenew") {
         const { id, now } = operation.entry.command;
         await this.prepareLeaseRenewal(id);
+        if (this.expiring.has(id)) {
+          if (this.state.auth.enabled) this.state.auth.requireIdentity(operation.entry.identity);
+          this.state.authorizeLease(operation.entry.identity, BigInt(id), true);
+          return { index: this.applied, value: "0" };
+        }
         const ttl = String(this.state.apply(operation.entry));
         return { index: this.applied, value: await this.finishLeaseRenewal(id, BigInt(now), ttl) };
       }
@@ -1190,6 +1275,7 @@ export class Raft {
   async renewPeerLease(id: string): Promise<string> {
     if (!this.isLeader) throw new NotLeaderError(this.leader);
     await this.prepareLeaseRenewal(id);
+    if (this.expiring.has(id)) return "0";
     const now = BigInt(Date.now());
     const ttl = this.state.leases.renew(BigInt(id), now).toString();
     return this.finishLeaseRenewal(id, now, ttl);
@@ -1360,6 +1446,7 @@ export class Raft {
     if (this.peerProbeTimer) clearInterval(this.peerProbeTimer);
     this.peerProbeController.abort();
     this.state.mvcc.stopCompaction();
+    this.tokens.clear();
     if (this.backendTimer) clearTimeout(this.backendTimer);
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
@@ -1371,6 +1458,6 @@ export class Raft {
       pending.reject(new EtcdError(RpcCode.Unavailable, "etcdserver: member stopped"));
     }
     this.pendingRequests.clear();
-    try { this.checkpoint(); } finally { this.storage.close(); }
+    try { if (!this.fatal) this.checkpoint(); } finally { this.storage.close(); }
   }
 }
