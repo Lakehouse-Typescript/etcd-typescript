@@ -103,4 +103,4 @@ const client = new EtcdClient({
 });
 ~~~
 
-TLS credentials are buffers containing PEM data. Username and password authentication obtains and refreshes tokens as needed. Close the client when its channels are no longer needed.
+TLS credentials are buffers containing PEM data. Username and password authentication obtains and refreshes tokens as needed. Close the client after use.

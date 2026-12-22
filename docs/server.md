@@ -21,7 +21,7 @@ client-transport-security:
 node bin/etcd-ts.js --config-file ./etcd.yml
 ~~~
 
-Without a file, environment settings use the `ETCD_` prefix and uppercase flag names with underscores, such as `ETCD_LISTEN_CLIENT_URLS`. Set each option through either the environment or the command line. Run `--help` for the available flags. Client and peer TLS options can be grouped under `client-transport-security` and `peer-transport-security`.
+For environment and command-line configuration, use the `ETCD_` prefix and uppercase flag names with underscores, such as `ETCD_LISTEN_CLIENT_URLS`. Set each option through either the environment or the command line. Run `--help` for the available flags. Client and peer TLS options can be grouped under `client-transport-security` and `peer-transport-security`.
 
 Duration settings in YAML accept integer nanoseconds, following the upstream configuration format. Duration strings such as `5s` also work. Command-line duration flags use strings such as `5s`.
 
@@ -63,6 +63,8 @@ For remote peers, use HTTPS URLs and provide a peer certificate, key, and truste
 ~~~
 
 The peer certificate should support server and client authentication and match the advertised hostname. The default peer transport follows etcd's Raft protocol. The `--peer-client-cert-auth` flag also enables peer certificate authentication with the system trust store.
+
+Peer certificates with matching subject and issuer names are checked for a valid signature from the configured CA, validity, key usage, and certificate extensions. Hostname and peer-name restrictions apply to these certificates as well.
 
 `--listen-peer-urls` accepts a comma-separated list. The programmatic API accepts `listenPeerUrls` and can use `peerClientTls` for a separate outgoing client certificate. The CLI equivalents are `--peer-client-cert-file` and `--peer-client-key-file`.
 
@@ -191,7 +193,7 @@ Raft pre-voting is enabled by default. Set `--pre-vote=false` or `preVote: false
 
 `--quota-backend-bytes` sets the backend quota. The default is 2 GiB. A value of 0 selects the default, and a negative value disables the quota. A quota alarm allows reads and deletions while the member's writes are capped. Compact and defragment the backend, then disarm the alarm to resume writes.
 
-`--auto-compaction-mode periodic --auto-compaction-retention 1h` keeps approximately one hour of history. A number without a unit is interpreted as hours. Revision mode accepts a revision count and compacts every five minutes. The default retention of 0 leaves automatic compaction disabled.
+`--auto-compaction-mode periodic --auto-compaction-retention 1h` keeps approximately one hour of history. A unitless number is interpreted as hours. Revision mode accepts a revision count and compacts every five minutes. Set retention to 0 to leave automatic compaction disabled.
 
 `--feature-gates LeaseCheckpoint=true` enables periodic checkpoints for long-lived leases. Checkpoints preserve the remaining TTL through leadership changes and are persisted in the backend. The embedded API also accepts `leaseCheckpointIntervalMs` to set the checkpoint interval.
 
@@ -209,7 +211,7 @@ The server accepts the v3.7 feature gates through `--feature-gates` or the embed
 
 `--backend-bbolt-freelist-type` selects `array` or `map` storage allocation. Set `--bootstrap-defrag-threshold-megabytes` to a positive value to reclaim that amount of free backend space at startup. The embedded options are `freelistType` and `bootstrapDefragThresholdMegabytes`.
 
-WAL and backend writes use filesystem synchronization by default. `--memory-mlock` keeps backend pages resident when the operating system permits locking. Set `--unsafe-no-fsync` for disposable workloads where persistence across a system failure is unnecessary.
+WAL and backend writes use filesystem synchronization by default. `--memory-mlock` keeps backend pages resident when the operating system permits locking. Set `--unsafe-no-fsync` to skip synchronization for disposable workloads.
 
 `--raft-read-timeout` and `--raft-write-timeout` control peer connection timeouts, with a minimum of five seconds. `--initial-election-tick-advance` controls the initial election advance for multi-member clusters. `--downgrade-check-time` sets the version check interval.
 

@@ -42,6 +42,8 @@ The same environment also supports `npm run test:upstream:cluster` for membershi
 
 For rolling upgrades and downgrades across minor releases, set `ETCD_LAST_RELEASE_BINARY` to the previous minor release server and run `npm run test:upstream:upgrade` with the same environment.
 
-The test adapter reports readiness to the upstream harness and uses bcrypt cost 4 for the test processes. Set `ETCD_E2E_RUN` to select a different Go test expression.
+The test adapter reports readiness to the upstream harness and uses bcrypt cost 4 for the test processes. Set `ETCD_E2E_RUN` to select a different Go test expression. Local TLS tests cover common-name rejection and self-issued certificate chains. Peer certificate policies are enforced before Raft requests are processed. Rejected peers can receive a connection error after the TLS handshake. The operations selection uses local coverage for the certificate-name checks in `TestEtcdPeerCNAuth` and `TestEtcdPeerMultiCNAuth`, whose upstream assertions also check Go's handshake alerts.
+
+To compare mixed clusters with the previous minor release, set `ETCD_LAST_RELEASE_BINARY` and run `npm run test:previous`.
 
 The MVCC index and retained watch history reside in memory. Compact history periodically and size members for their working sets. The default 2 GiB backend quota uses allocated bbolt pages. Compaction makes pages available for reuse, and defragmentation returns unused space. Configure the quota with `--quota-backend-bytes` for the deployment. Exercise failover, recovery, and capacity under the expected workload before deployment.
