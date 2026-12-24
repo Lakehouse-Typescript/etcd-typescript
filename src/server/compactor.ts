@@ -1,3 +1,4 @@
+import { EtcdServerError } from "../core/errors.js";
 export type CompactionMode = "periodic" | "revision";
 export interface CompactionSettings { mode: CompactionMode; retention: bigint }
 
@@ -7,7 +8,7 @@ const units: Record<string, bigint> = {
 };
 
 export function compactionSettings(mode: string, value: string): CompactionSettings | undefined {
-  if (mode !== "periodic" && mode !== "revision") throw new Error("Invalid auto-compaction mode");
+  if (mode !== "periodic" && mode !== "revision") throw new EtcdServerError("INVALID_OPTIONS", "Invalid auto-compaction mode");
   let retention = 0n;
   if (/^\+?\d+$/.test(value)) {
     retention = BigInt(value) * (mode === "periodic" ? units.h! : 1n);
@@ -17,15 +18,15 @@ export function compactionSettings(mode: string, value: string): CompactionSetti
     while (offset < value.length) {
       part.lastIndex = offset;
       const match = part.exec(value);
-      if (!match) throw new Error("Invalid auto-compaction retention");
+      if (!match) throw new EtcdServerError("INVALID_OPTIONS", "Invalid auto-compaction retention");
       const [whole = "", fraction = ""] = match[1]!.split(".");
       const unit = units[match[2]!]!;
       retention += BigInt(whole || "0") * unit + BigInt(fraction || "0") * unit / 10n ** BigInt(fraction.length);
       offset = part.lastIndex;
     }
-    if (!offset || value === "+") throw new Error("Invalid auto-compaction retention");
+    if (!offset || value === "+") throw new EtcdServerError("INVALID_OPTIONS", "Invalid auto-compaction retention");
   }
-  if (retention >= 1n << 63n) throw new Error("Invalid auto-compaction retention");
+  if (retention >= 1n << 63n) throw new EtcdServerError("INVALID_OPTIONS", "Invalid auto-compaction retention");
   return retention === 0n ? undefined : { mode, retention };
 }
 

@@ -4,12 +4,13 @@ import type { Member, NodeIdentity } from "../raft/types.js";
 import { storedWalIdentity } from "../storage/wal.js";
 import { identityFor } from "./config.js";
 import type { ServerOptions } from "./index.js";
+import { EtcdServerError } from "../core/errors.js";
 
 interface PeerMember { id: string; name?: string; peerURLs: string[]; clientURLs?: string[]; isLearner?: boolean }
 
 async function members(address: string, options: ServerOptions): Promise<{ clusterId: string; members: Member[] }> {
   const url = peerUrl(address);
-  if (peerSecure(url) && !options.peerTls) throw new Error("Peer TLS credentials are required");
+  if (peerSecure(url) && !options.peerTls) throw new EtcdServerError("INVALID_OPTIONS", "Peer TLS credentials are required");
   return new Promise((resolve, reject) => {
     const request = peerRequest(url, {
       ...peerRequestTls(options.peerTls, options.peerClientTls), method: "GET", path: "/members",
@@ -51,7 +52,7 @@ export async function discoverIdentity(options: ServerOptions): Promise<NodeIden
     if (self) self.id = stored.memberId;
     return { ...fallback, ...stored };
   }
-  if (!initial || !Object.hasOwn(initial, name)) throw new Error("Joining requires the initial cluster and local member name");
+  if (!initial || !Object.hasOwn(initial, name)) throw new EtcdServerError("INVALID_OPTIONS", "Joining requires the initial cluster and local member name");
   const expected = Object.entries(initial).map(([memberName, urls]) => ({ name: memberName,
     urls: (typeof urls === "string" ? [urls] : [...urls]).map((url) => peerOrigin(peerUrl(url))).sort() }));
   let last: unknown;
@@ -69,5 +70,6 @@ export async function discoverIdentity(options: ServerOptions): Promise<NodeIden
       return { clusterId: found.clusterId, memberId: local.id, genesis: { members: found.members } };
     } catch (error) { last = error; }
   }
-  throw new Error("Could not discover the existing cluster", { cause: last });
+  throw new EtcdServerError("DISCOVERY_FAILED", "Could not discover the existing cluster" +
+    (last instanceof Error ? ": " + last.message : ""), { cause: last });
 }

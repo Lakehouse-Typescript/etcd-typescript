@@ -134,27 +134,28 @@ test("a data directory moves between upstream and TypeScript members", { timeout
     await client.cluster.update(member.ID, []);
     await stopGo();
     await startTs();
-    await assert.rejects(client.compact("0", true), { code: 11 });
-    await assert.rejects(client.txn({ success: [{ request_range: { key: Buffer.from("/go/0"), revision: "-1" } }] }), { code: 11 });
+    await assert.rejects(client.compact("0", true), { status: 11 });
+    await assert.rejects(client.txn({ success: [{ request_range: { key: Buffer.from("/go/0"), revision: "-1" } }] }), { status: 11 });
     assert.deepEqual((await client.cluster.list()).members[0].peerURLs, []);
     await client.cluster.update(member.ID, [peer]);
     assert.equal((await client.get("/go/11")).toString(), "go11");
     assert.throws(() => createEtcdServer({ name: "disk", dataDir, listenClientUrls: [endpoint], listenPeerUrl: peer,
-      initialCluster, clusterToken }), /locked|lock/i);
+      initialCluster, clusterToken }), { code: "DATA_DIR_IN_USE" });
     for (let i = 0; i < 12; i++) await client.put("/ts/" + i, "ts" + i);
     for (let i = 0; i < 4; i++) await client.put("/ts/large", Buffer.alloc(128 * 1024, i));
     const revision = (await client.range({ key: Buffer.from("/ts/large") })).header.revision;
     await client.compact(revision, true);
     const size = await client.maintenance.status();
     assert.ok(BigInt(size.dbSizeInUse) < BigInt(size.dbSize));
+    await stopTs();
+    // As with etcd, the file is locked until the member stops.
     if (process.env.ETCDUTL_REFERENCE_BINARY) {
       await promisify(execFile)(process.env.ETCDUTL_REFERENCE_BINARY,
-        ["snapshot", "status", join(dataDir, "member", "snap", "db"), "--write-out", "json"]);
+        ["snapshot", "status", join(dataDir, "member", "snap", "db"), "--write-out", "json"], { timeout: 10_000 });
     }
-    await stopTs();
     const goBackup = appendIncompleteWalRecord(dataDir);
     await startGo();
-    await assert.rejects(client.compact("0", true), { code: 11 });
+    await assert.rejects(client.compact("0", true), { status: 11 });
     assert.ok(readdirSync(join(dataDir, "member", "wal")).includes(goBackup.split("/").at(-1)));
     assert.equal((await client.get("/go/11")).toString(), "go11");
     assert.equal((await client.get("/ts/11")).toString(), "ts11");
@@ -202,7 +203,7 @@ test("a TypeScript restored directory opens with upstream", { timeout: 45000 }, 
     assert.equal(result.kvs[0].value.toString(), "value");
     assert.equal(BigInt(result.header.revision), BigInt(original.header.revision) + 101n);
     assert.equal((await client.leaseTimeToLive("123", true)).keys[0].toString(), "/restore/leased");
-    await assert.rejects(client.range({ key: Buffer.from("/restore/key"), revision: original.header.revision }), { code: 11 });
+    await assert.rejects(client.range({ key: Buffer.from("/restore/key"), revision: original.header.revision }), { status: 11 });
     await client.put("/restore/next", "next");
   } catch (error) { throw new Error("Restored directory handoff failed: " + log, { cause: error }); }
   finally {
@@ -239,7 +240,7 @@ test("an upstream restored directory opens with TypeScript", { skip: !process.en
     const result = await client.range({ key: Buffer.from("/restore/key") });
     assert.equal(result.kvs[0].value.toString(), "value");
     assert.equal(BigInt(result.header.revision), BigInt(original.header.revision) + 100n);
-    await assert.rejects(client.range({ key: Buffer.from("/restore/key"), revision: original.header.revision }), { code: 11 });
+    await assert.rejects(client.range({ key: Buffer.from("/restore/key"), revision: original.header.revision }), { status: 11 });
     await client.put("/restore/next", "next");
   } finally {
     client?.close(); await server?.close(); await source.close(); await rm(directory, { recursive: true, force: true });

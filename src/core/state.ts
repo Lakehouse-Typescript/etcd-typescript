@@ -53,11 +53,7 @@ export class EtcdState {
 
   private authorizeLeaseKeys(identity: AuthIdentity | undefined, write: boolean, id?: bigint): void {
     if (!this.auth.enabled) return;
-    const all = this.mvcc.range({ key: Buffer.from([0]), range_end: Buffer.from([0]) });
-    for (const kv of all.kvs) {
-      const lease = int64(kv.lease);
-      if (lease !== 0n && (id === undefined || lease === id)) this.auth.requireRange(identity, kv.key, undefined, write);
-    }
+    for (const key of this.mvcc.leaseKeys(id)) this.auth.requireRange(identity, key, undefined, write);
   }
 
   private authorizeTxn(request: TxnRequest, identity?: AuthIdentity): void {
@@ -144,8 +140,17 @@ export class EtcdState {
     return { mvcc: this.mvcc.snapshot(), leases: this.leases.snapshot(), auth: this.auth.snapshot(), alarms: this.alarms(),
       versions: { ...this.versions, ...(this.versions.downgrade ? { downgrade: { ...this.versions.downgrade } } : {}) } };
   }
+  /** Starts to collect what the backend file has to store. */
+  trackChanges(): void {
+    this.mvcc.trackChanges();
+    this.leases.trackChanges();
+  }
   restore(snapshot: StateSnapshot): void {
     this.mvcc.restore(snapshot.mvcc);
+    this.restoreRest(snapshot);
+  }
+  /** Replaces everything but the keys. */
+  restoreRest(snapshot: Omit<StateSnapshot, "mvcc">): void {
     this.leases.restore(snapshot.leases);
     this.auth.restore(snapshot.auth);
     this.activeAlarms = (snapshot.alarms ?? []).map((a) => ({ ...a }));

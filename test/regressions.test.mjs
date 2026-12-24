@@ -308,7 +308,7 @@ test("reads fail over from a hung endpoint without retrying uncertain writes", {
     assert.equal(ranges, 1);
     const writer = new EtcdClient({ endpoints: [url(port), instance.endpoint], timeoutMs: 250, connectTimeoutMs: 200 });
     clients.push(writer);
-    await assert.rejects(writer.put("/uncertain", "value"), (error) => error.code === 4);
+    await assert.rejects(writer.put("/uncertain", "value"), (error) => error.status === 4);
     assert.equal(puts, 1);
     assert.equal(await instance.client.get("/uncertain"), undefined);
     const delayed = new EtcdClient({ endpoints: [url(port), url(slowPort)], timeoutMs: 1200, connectTimeoutMs: 150 });
@@ -358,13 +358,13 @@ test("established watches survive token expiry and still enforce revoked permiss
     await auth.enable();
     const { token } = await instance.client.auth.authenticate("app", "app-password");
     user = new EtcdClient({ endpoints: [instance.endpoint], token });
-    await assert.rejects(user.auth.changePassword("app", "new-password"), (error) => error.code === 7);
+    await assert.rejects(user.auth.changePassword("app", "new-password"), (error) => error.status === 7);
     watch = await user.bidiStream("Watch", "Watch", { timeoutMs: 10000 });
     const replies = watch[Symbol.asyncIterator]();
     watch.write({ create_request: { key: b("/key") } });
     assert.equal((await replies.next()).value.created, true);
     await delay(2200);
-    await assert.rejects(user.get("/key"), (error) => error.code === 16);
+    await assert.rejects(user.get("/key"), (error) => error.status === 16);
     await root.put("/key", "still watched");
     assert.equal((await replies.next()).value.events[0].kv.value.toString(), "still watched");
     await root.auth.revokePermission("reader", "/key");

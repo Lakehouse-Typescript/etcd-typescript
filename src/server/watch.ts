@@ -3,7 +3,6 @@ import type { AuthIdentity } from "../core/auth.js";
 import { inRange, int64 } from "../core/bytes.js";
 import { EtcdError, RpcCode } from "../core/errors.js";
 import type { WatchEvent } from "../core/messages.js";
-import { encode } from "../core/state.js";
 import { encodeMessage } from "../protocol/schema.js";
 import type { RpcContext, RpcRouter, Wire } from "./rpc.js";
 
@@ -22,19 +21,45 @@ interface Watcher {
 }
 
 export function streamError(error: unknown): Error & { code: number; details: string } {
-  const code = error instanceof EtcdError ? error.code : RpcCode.Internal;
+  const code = error instanceof EtcdError ? error.status : RpcCode.Internal;
   const details = error instanceof EtcdError ? error.message : "etcdserver: internal error";
   return Object.assign(new Error(details), { code, details });
 }
 
+/** The most revisions in one message, as in etcd. */
+const BATCH_REVISIONS = 1000;
+/** A message that has this many bytes gets no further revision. */
+const BATCH_BYTES = 4 * 1024 * 1024;
+/** The answers that may wait for a client that sends requests without reading. */
+const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
+
+/** About how much memory an event holds. */
+function eventSize({ kv, prev_kv: previous }: WatchEvent): number {
+  return 200 + kv.key.length + kv.value.length + (previous ? 200 + previous.key.length + previous.value.length : 0);
+}
+
+function messageSize(message: Wire): number {
+  let size = 200;
+  for (const event of message.events as WatchEvent[] ?? []) size += eventSize(event);
+  return size;
+}
+
+/**
+ * The watches of one stream. While the client reads slower than keys change, its watches stay behind and continue from the history
+ * when there is room again, so that a slow reader costs no memory.
+ */
 export class WatchStream {
   private readonly watches = new Map<string, Watcher>();
-  private readonly queue: Wire[] = [];
+  private readonly queue: Array<{ message: Wire; size: number }> = [];
   private queuedBytes = 0;
   private blocked = false;
   private closed = false;
+  /** Whether the client asked for the revision that all its watches have reached. */
+  private progressRequested = false;
   private nextId = 0n;
   private chain = Promise.resolve();
+  /** The users and permissions that the watches were last checked against. */
+  private checkedAuth = "";
   private readonly unsubscribe: () => void;
   private readonly progressTimer: NodeJS.Timeout;
 
@@ -46,7 +71,9 @@ export class WatchStream {
     this.progressTimer = setInterval(() => {
       for (const watch of this.watches.values()) {
         if (!watch.progress) continue;
-        if (watch.notify && watch.startRevision <= this.router.raft.state.mvcc.revision) this.progress(watch.id);
+        const { revision } = this.router.raft.state.mvcc;
+        // A progress report promises that every event up to its revision was sent.
+        if (watch.notify && watch.startRevision <= revision && watch.next > revision) this.progress(watch.id);
         watch.notify = true;
       }
     }, Math.min(2_147_483_647, interval + Math.floor(Math.random() * interval / 10)));
@@ -63,13 +90,13 @@ export class WatchStream {
   private send(message: Wire): void {
     if (this.closed) return;
     if (this.blocked) {
-      const size = encode(message).length;
+      const size = messageSize(message);
       this.queuedBytes += size;
-      if (this.queuedBytes > 32 * 1024 * 1024 || this.queue.length >= 4096) {
+      if (this.queuedBytes > MAX_QUEUED_BYTES && !message.events) {
         this.fail(new EtcdError(RpcCode.ResourceExhausted, "etcdserver: watch buffer is full"));
         return;
       }
-      this.queue.push(message);
+      this.queue.push({ message, size });
       this.router.metrics.pendingEvents += message.events?.length ?? 0;
     } else {
       this.writeMessage(message);
@@ -91,11 +118,12 @@ export class WatchStream {
     if (this.closed) return;
     this.blocked = false;
     while (this.queue.length && !this.blocked) {
-      const message = this.queue.shift()!;
-      this.queuedBytes -= encode(message).length;
+      const { message, size } = this.queue.shift()!;
+      this.queuedBytes -= size;
       this.router.metrics.pendingEvents -= message.events?.length ?? 0;
       this.writeMessage(message);
     }
+    this.pump();
   }
 
   private progress(id = "-1"): void {
@@ -151,59 +179,91 @@ export class WatchStream {
       this.watches.set(watch.id, watch);
       this.router.metrics.watchers++;
       this.send({ header: this.router.header(), watch_id: watch.id, created: true });
-      this.pumpWatch(watch);
+      this.pump();
     } else if (request.cancel_request) {
       const id = int64(request.cancel_request.watch_id).toString();
       if (this.removeWatch(id)) this.send({ header: this.router.header(), watch_id: id, canceled: true });
     } else if (request.progress_request) {
+      this.progressRequested = true;
       this.pump();
-      const watches = [...this.watches.values()], revision = this.router.raft.state.mvcc.revision;
-      if (watches.length && watches.every((watch) => watch.startRevision <= revision)) this.progress();
     }
   }
 
+  /** Sends what the watches have not sent yet, for as long as the client takes it. */
   private pump(): void {
     if (this.closed) return;
-    for (const watch of [...this.watches.values()]) this.pumpWatch(watch);
+    this.checkPermissions();
+    const { revision } = this.router.raft.state.mvcc;
+    if (!this.blocked) {
+      const behind = [...this.watches.values()].filter((watch) => watch.next <= revision);
+      // The one that is furthest behind goes first, so that each gets its turn.
+      behind.sort((a, b) => a.next < b.next ? -1 : a.next > b.next ? 1 : 0);
+      for (const watch of behind) {
+        if (this.blocked || this.closed) break;
+        this.pumpWatch(watch);
+      }
+    }
+    if (!this.progressRequested || this.closed) return;
+    const watches = [...this.watches.values()];
+    if (watches.some((watch) => watch.startRevision <= revision && watch.next <= revision)) return;
+    this.progressRequested = false;
+    if (watches.length && watches.every((watch) => watch.startRevision <= revision)) this.progress();
+  }
+
+  private cancel(watch: Watcher, error: unknown): void {
+    this.removeWatch(watch.id);
+    this.send({ header: this.router.header(), watch_id: watch.id, canceled: true,
+      cancel_reason: error instanceof Error ? error.message : "watch cancelled" });
+  }
+
+  /** Ends the watches whose user may no longer read the keys, also those that wait for changes. A user stays signed in here. */
+  private checkPermissions(): void {
+    const { auth } = this.router.raft.state, current = `${auth.enabled} ${auth.revision}`;
+    if (current === this.checkedAuth) return;
+    this.checkedAuth = current;
+    for (const watch of this.watches.values()) {
+      const identity = watch.identity ? { ...watch.identity, revision: auth.revision } : undefined;
+      try { auth.requireRange(identity, watch.key, watch.end, false); } catch (error) { this.cancel(watch, error); }
+    }
   }
 
   private pumpWatch(watch: Watcher): void {
     const store = this.router.raft.state.mvcc;
     try {
-      const auth = this.router.raft.state.auth;
-      // An established watch keeps its authenticated user while permissions are rechecked.
-      const identity = watch.identity ? { ...watch.identity, revision: auth.revision } : undefined;
-      auth.requireRange(identity, watch.key, watch.end, false);
       if (watch.next < store.compactRevision) {
         this.removeWatch(watch.id);
         this.send({ header: this.router.header(), watch_id: watch.id, canceled: true, compact_revision: store.compactRevision.toString() });
         return;
       }
-      if (watch.next > store.revision) return;
-      let pending: WatchEvent[] = [], revisions = 0;
-      for (const [revision, batch] of store.replay(watch.next)) {
-        const events = batch.filter((e) => inRange(e.kv.key, watch.key, watch.end));
-        if (events.length) {
-          if (revisions === 1000) {
-            if (pending.length) { this.sendEvents(watch, store.revision, pending); watch.notify = false; }
-            pending = []; revisions = 0;
-          }
-          for (const event of events) {
-            if (!watch.filters.has(event.type === "PUT" ? "NOPUT" : "NODELETE")) {
-              pending.push({ type: event.type, kv: event.kv, ...(watch.previous && event.prev_kv ? { prev_kv: event.prev_kv } : {}) });
+      let pending: WatchEvent[] = [], revisions = 0, bytes = 0;
+      const deliver = () => {
+        if (pending.length) { this.sendEvents(watch, store.revision, pending); watch.notify = false; }
+        pending = []; revisions = 0; bytes = 0;
+      };
+      while (watch.next <= store.revision) {
+        const batches = store.replay(watch.next, BATCH_REVISIONS);
+        for (const [revision, batch] of batches) {
+          const events = batch.filter((e) => inRange(e.kv.key, watch.key, watch.end));
+          if (events.length) {
+            if (revisions === BATCH_REVISIONS || bytes >= BATCH_BYTES) {
+              deliver();
+              // `watch.next` is this revision, where the watch continues later.
+              if (this.blocked || this.closed) return;
             }
+            for (const event of events) {
+              if (watch.filters.has(event.type === "PUT" ? "NOPUT" : "NODELETE")) continue;
+              const sent = { type: event.type, kv: event.kv, ...(watch.previous && event.prev_kv ? { prev_kv: event.prev_kv } : {}) };
+              pending.push(sent);
+              bytes += eventSize(sent);
+            }
+            revisions++;
           }
-          revisions++;
+          watch.next = revision + 1n;
         }
-        watch.next = revision + 1n;
+        if (batches.length < BATCH_REVISIONS) watch.next = store.revision + 1n;
       }
-      if (pending.length) { this.sendEvents(watch, store.revision, pending); watch.notify = false; }
-      if (watch.next <= store.revision) watch.next = store.revision + 1n;
-    } catch (error) {
-      this.removeWatch(watch.id);
-      this.send({ header: this.router.header(), watch_id: watch.id, canceled: true,
-        cancel_reason: error instanceof Error ? error.message : "watch cancelled" });
-    }
+      deliver();
+    } catch (error) { this.cancel(watch, error); }
   }
 
   private sendEvents(watch: Watcher, revision: bigint, events: WatchEvent[]): void {
@@ -247,7 +307,7 @@ export class WatchStream {
     clearInterval(this.progressTimer);
     this.router.metrics.watchStreams--;
     this.router.metrics.watchers -= this.watches.size;
-    for (const message of this.queue) this.router.metrics.pendingEvents -= message.events?.length ?? 0;
+    for (const { message } of this.queue) this.router.metrics.pendingEvents -= message.events?.length ?? 0;
     this.watches.clear();
     this.queue.length = 0;
   }

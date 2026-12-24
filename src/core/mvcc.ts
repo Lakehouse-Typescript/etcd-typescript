@@ -1,13 +1,14 @@
-import { inRange, int64 } from "./bytes.js";
-import { errors } from "./errors.js";
-import { hashKv } from "./hash.js";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
+import { encodeKeyValue, encodeTombstone, keyValueSize, revisionKey, writeKeyValue } from "../protocol/kv-codec.js";
+import { inRange, int64, int64Text } from "./bytes.js";
+import { errors, EtcdServerError } from "./errors.js";
+import { crc32c } from "./hash.js";
+import { KeyIndex, keyId, visibleAt, type KeyItem, type Version } from "./key-index.js";
 import type {
-  Compare, DeleteRequest, DeleteResponse, Header, KeyValue, PutRequest, PutResponse,
+  Compare, DeleteRequest, DeleteResponse, Header, Int64, KeyValue, PutRequest, PutResponse,
   RangeRequest, RangeResponse, RequestOp, ResponseOp, TxnRequest, TxnResponse, WatchEvent,
 } from "./messages.js";
 
-interface Version { kv: KeyValue; deleted: boolean; sub: number }
 interface Interval { key: Uint8Array; end?: Uint8Array }
 interface Writes { puts: Map<string, Uint8Array>; deletes: Interval[] }
 interface PlannedTxn { succeeded: boolean; operations: PlannedOp[] }
@@ -17,47 +18,54 @@ type PlannedOp =
   | { kind: "delete"; request: DeleteRequest }
   | { kind: "txn"; plan: PlannedTxn };
 
+/** One version of a key, as snapshots and `history()` show it. */
+export interface StoredVersion { kv: KeyValue; deleted: boolean; sub: number }
 export interface MvccSnapshot {
   revision: string;
   compactRevision: string;
-  entries: Array<[string, Version[]]>;
+  entries: Array<[string, StoredVersion[]]>;
   events: Array<[string, WatchEvent[]]>;
 }
-
-export type RevisionListener = (revision: bigint, events: readonly WatchEvent[]) => void;
+export interface HashResult { hash: number; compact_revision: string; hash_revision: string }
+/** One compaction. `resumed` means that a restart interrupted it. */
+interface Compaction { revision: number; previous: number; resumed: boolean }
 export interface CompactionOptions { batchLimit?: number; sleepMs?: number }
+/** A change of the `key` bucket in the backend file, where the keys are revisions. */
+export interface RevisionChange { key: Buffer; value?: Buffer }
 
-function compactable(versions: readonly Version[], revision: bigint): number {
-  if (revision < 0n) return 0;
-  let low = 0, high = versions.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if (int64(versions[mid]!.kv.mod_revision) <= revision) low = mid + 1;
-    else high = mid;
-  }
-  if (!low) return 0;
-  const last = versions[low - 1]!;
-  return low - (last.deleted && int64(last.kv.mod_revision) < revision ? 0 : 1);
-}
-
-function copyKv(kv: KeyValue): KeyValue {
-  return { ...kv, key: Buffer.from(kv.key), value: Buffer.from(kv.value) };
-}
+const EMPTY = Buffer.alloc(0);
+const NO_KEY: KeyValue = { key: EMPTY, value: EMPTY, create_revision: "0", mod_revision: "0", version: "0", lease: "0" };
+const SLICE_MS = 5;
 
 function versionSize(kv: KeyValue): number { return kv.key.length + kv.value.length + 64; }
 
-function copyEvent(event: WatchEvent): WatchEvent {
-  return {
-    type: event.type, kv: copyKv(event.kv),
-    ...(event.prev_kv === undefined ? {} : { prev_kv: copyKv(event.prev_kv) }),
-  };
+/** Whether a compaction at `revision` keeps this version: the newest one of each key, and a deletion at exactly this revision. */
+function survives(version: Version, revision: number): boolean {
+  return version.main > revision || version.until > revision && (!version.deleted || version.main === revision);
 }
 
-function keyId(key: Uint8Array): string { return Buffer.from(key).toString("base64"); }
-function header(revision: bigint): Header { return { revision: revision.toString() }; }
+function safeRevision(value: string): number {
+  const revision = Number(int64(value));
+  if (!Number.isSafeInteger(revision)) throw new Error("Revision exceeds the supported integer range");
+  return revision;
+}
+/** A revision in a request. Values that a number cannot hold are far above every stored revision and stay so. */
+function requestRevision(value: Int64 | undefined): number { return value === undefined || value === "0" ? 0 : Number(int64(value)); }
+
+function toEvent({ kv, deleted, previous }: Version): WatchEvent {
+  return { type: deleted ? "DELETE" : "PUT", kv, ...(previous === undefined ? {} : { prev_kv: previous }) };
+}
+function tombstone(key: Buffer, revision: number): KeyValue {
+  return { key, value: EMPTY, create_revision: "0", mod_revision: int64Text(revision), version: "0", lease: "0" };
+}
+
+function header(revision: number): Header { return { revision: `${revision}` as `${bigint}` }; }
 function requireKey(key: Uint8Array | undefined): asserts key is Uint8Array {
   if (!key?.length) throw errors.emptyKey();
 }
+
+const SORT_ORDERS = ["NONE", "ASCEND", "DESCEND"], SORT_TARGETS = ["KEY", "VERSION", "CREATE", "MOD", "VALUE"];
+const COMPARE_TARGETS = ["VERSION", "CREATE", "MOD", "VALUE", "LEASE"], COMPARE_RESULTS = ["EQUAL", "GREATER", "LESS", "NOT_EQUAL"];
 
 function enumValue(value: string | number | undefined, names: readonly string[]): string {
   if (value === undefined) return names[0]!;
@@ -69,11 +77,11 @@ function enumValue(value: string | number | undefined, names: readonly string[])
 export function validateRange(request: RangeRequest): void {
   requireKey(request.key);
   try {
-    enumValue(request.sort_order, ["NONE", "ASCEND", "DESCEND"]);
-    enumValue(request.sort_target, ["KEY", "VERSION", "CREATE", "MOD", "VALUE"]);
+    enumValue(request.sort_order, SORT_ORDERS);
+    enumValue(request.sort_target, SORT_TARGETS);
   } catch { throw errors.invalid("invalid sort option"); }
   for (const n of [request.limit, request.revision, request.min_mod_revision, request.max_mod_revision,
-    request.min_create_revision, request.max_create_revision]) int64(n);
+    request.min_create_revision, request.max_create_revision]) if (n !== undefined && n !== "0") int64(n);
 }
 
 export function validatePut(request: PutRequest): void {
@@ -97,8 +105,8 @@ export function validateTxn(request: TxnRequest, budget = Infinity): void {
   if (size > budget) throw errors.invalid("too many operations in txn request");
   for (const cmp of compares) {
     requireKey(cmp.key);
-    enumValue(cmp.target, ["VERSION", "CREATE", "MOD", "VALUE", "LEASE"]);
-    enumValue(cmp.result, ["EQUAL", "GREATER", "LESS", "NOT_EQUAL"]);
+    enumValue(cmp.target, COMPARE_TARGETS);
+    enumValue(cmp.result, COMPARE_RESULTS);
   }
   for (const op of [...success, ...failure]) {
     const count = [op.request_range, op.request_put, op.request_delete_range, op.request_txn]
@@ -133,15 +141,10 @@ function validateWrites(operations: RequestOp[]): Writes {
   return writes;
 }
 
-function hasWrites(request: TxnRequest): boolean {
-  return [...request.success ?? [], ...request.failure ?? []].some((op) =>
-    Boolean(op.request_put || op.request_delete_range || op.request_txn && hasWrites(op.request_txn)));
-}
-
 function compareNumbers(a: bigint, b: bigint): number { return a < b ? -1 : a > b ? 1 : 0; }
 
 function compareKv(cmp: Compare, kv: KeyValue | undefined): boolean {
-  const target = enumValue(cmp.target, ["VERSION", "CREATE", "MOD", "VALUE", "LEASE"]);
+  const target = enumValue(cmp.target, COMPARE_TARGETS);
   let result: number;
   if (target === "VALUE") {
     if (!kv) return false;
@@ -153,7 +156,7 @@ function compareKv(cmp: Compare, kv: KeyValue | undefined): boolean {
       target === "MOD" ? cmp.mod_revision : cmp.lease;
     result = compareNumbers(int64(a), int64(b));
   }
-  switch (enumValue(cmp.result, ["EQUAL", "GREATER", "LESS", "NOT_EQUAL"])) {
+  switch (enumValue(cmp.result, COMPARE_RESULTS)) {
     case "EQUAL": return result === 0;
     case "GREATER": return result > 0;
     case "LESS": return result < 0;
@@ -161,124 +164,124 @@ function compareKv(cmp: Compare, kv: KeyValue | undefined): boolean {
   }
 }
 
+function sortEntries(kvs: KeyValue[], target: string, descending: boolean): void {
+  const compare = target === "KEY" ? (a: KeyValue, b: KeyValue) => Buffer.compare(a.key, b.key)
+    : target === "VALUE" ? (a: KeyValue, b: KeyValue) => Buffer.compare(a.value, b.value)
+    : (a: KeyValue, b: KeyValue) => {
+      const field = target === "VERSION" ? "version" : target === "CREATE" ? "create_revision" : "mod_revision";
+      return Number(a[field]) - Number(b[field]);
+    };
+  kvs.sort(descending ? (a, b) => -compare(a, b) : compare);
+}
+
+/** Reads and writes of one request. Writes stay here until the whole request has succeeded. */
 class View {
-  readonly staged = new Map<string, KeyValue | undefined>();
-  readonly events: WatchEvent[] = [];
+  private readonly staged = new Map<string, KeyValue | undefined>();
+  readonly writes: Array<{ id: string; kv: KeyValue; deleted: boolean }> = [];
   readonly counts = { ranges: 0, puts: 0, deletes: 0, putBytes: 0 };
 
-  constructor(readonly store: MvccStore, readonly leaseExists: (id: bigint) => boolean) {}
+  constructor(private readonly store: MvccStore, private readonly index: KeyIndex, private readonly leaseExists: (id: bigint) => boolean) {}
 
-  get revision(): bigint { return this.store.revision + (this.events.length ? 1n : 0n); }
+  private get revision(): number { return this.store.current + (this.writes.length ? 1 : 0); }
 
-  lookup(key: Uint8Array): KeyValue | undefined {
-    const id = keyId(key);
-    return this.staged.has(id) ? this.staged.get(id) : this.store.at(id, this.store.revision);
+  private lookup(id: string): KeyValue | undefined {
+    if (this.staged.has(id)) return this.staged.get(id);
+    const item = this.index.find(id);
+    return item?.live ? item.versions[item.versions.length - 1]!.kv : undefined;
   }
 
-  all(key: Uint8Array, end?: Uint8Array, revision = 0n): KeyValue[] {
-    if (revision > this.revision) throw errors.futureRevision();
-    if (revision > 0n && revision < this.store.compactRevision) throw errors.compacted();
-    const current = revision <= 0n || revision === this.revision;
-    const at = revision <= 0n ? this.store.revision : revision;
-    const ids = new Set(this.store.idsInRange(key, end));
-    if (current) for (const id of this.staged.keys()) ids.add(id);
-    const kvs: KeyValue[] = [];
-    for (const id of ids) {
-      const kv = current && this.staged.has(id) ? this.staged.get(id) : this.store.at(id, at);
-      if (kv && inRange(kv.key, key, end)) kvs.push(kv);
+  private all(key: Uint8Array, end: Uint8Array | undefined, revision = 0): KeyValue[] {
+    const current = revision <= 0 || revision === this.revision, start = keyId(key);
+    if (!end?.length) {
+      const item = current ? undefined : this.index.find(start);
+      const kv = current ? this.lookup(start) : item && visibleAt(item, revision)?.kv;
+      return kv ? [kv] : [];
     }
-    return kvs.sort((a, b) => Buffer.compare(a.key, b.key));
+    const stop = end.length === 1 && end[0] === 0 ? undefined : keyId(end), kvs: KeyValue[] = [];
+    if (current && this.staged.size) {
+      const found = new Map<string, KeyValue>();
+      this.index.scan(start, stop, (item) => {
+        if (item.live && !this.staged.has(item.id)) found.set(item.id, item.versions[item.versions.length - 1]!.kv);
+      });
+      for (const [id, kv] of this.staged) if (kv && id >= start && (stop === undefined || id < stop)) found.set(id, kv);
+      return [...found].sort(([a], [b]) => a < b ? -1 : 1).map(([, kv]) => kv);
+    }
+    this.index.scan(start, stop, (item) => {
+      const kv = current ? item.live ? item.versions[item.versions.length - 1]!.kv : undefined : visibleAt(item, revision)?.kv;
+      if (kv) kvs.push(kv);
+    });
+    return kvs;
   }
 
   range(request: RangeRequest): RangeResponse {
     this.counts.ranges++;
     validateRange(request);
-    const all = this.all(request.key, request.range_end, int64(request.revision));
-    const count = all.length.toString();
-    if (request.count_only) return { header: header(this.revision), kvs: [], more: false, count };
-    const minMod = int64(request.min_mod_revision), maxMod = int64(request.max_mod_revision);
-    const minCreate = int64(request.min_create_revision), maxCreate = int64(request.max_create_revision);
-    const order = enumValue(request.sort_order, ["NONE", "ASCEND", "DESCEND"]);
-    const target = enumValue(request.sort_target, ["KEY", "VERSION", "CREATE", "MOD", "VALUE"]);
-    const limit = int64(request.limit);
-    const defaultOrder = order === "NONE" || target === "KEY" && order === "ASCEND";
-    const hasFilters = minMod !== 0n || maxMod !== 0n || minCreate !== 0n || maxCreate !== 0n;
-    const candidates = defaultOrder && !hasFilters && limit > 0n && BigInt(all.length) > limit + 1n
-      ? all.slice(0, Number(limit + 1n)) : all;
-    const filtered = candidates.filter((kv) => {
-      const mod = int64(kv.mod_revision), create = int64(kv.create_revision);
-      return (minMod === 0n || mod >= minMod) && (maxMod === 0n || mod <= maxMod) &&
-        (minCreate === 0n || create >= minCreate) && (maxCreate === 0n || create <= maxCreate);
-    });
-    if (target !== "KEY" || order === "DESCEND") {
-      filtered.sort((a, b) => {
-        let cmp: number;
-        if (target === "KEY") cmp = Buffer.compare(a.key, b.key);
-        else if (target === "VALUE") cmp = Buffer.compare(a.value, b.value);
-        else {
-          const field = target === "VERSION" ? "version" : target === "CREATE" ? "create_revision" : "mod_revision";
-          cmp = compareNumbers(int64(a[field]), int64(b[field]));
-        }
-        return order === "DESCEND" ? -cmp : cmp;
-      });
-    }
-    const more = limit > 0n && BigInt(filtered.length) > limit;
-    const selected = more ? filtered.slice(0, Number(limit)) : filtered;
-    const kvs = selected.map((kv) => {
-      const copy = copyKv(kv);
-      if (request.keys_only) {
-        copy.value = Buffer.alloc(0);
-        if (target !== "VALUE") copy.lease = "0";
+    const revision = requestRevision(request.revision), limit = requestRevision(request.limit);
+    if (revision > this.revision) throw errors.futureRevision();
+    if (revision > 0 && revision < this.store.compacted) throw errors.compacted();
+    const minMod = requestRevision(request.min_mod_revision), maxMod = requestRevision(request.max_mod_revision);
+    const minCreate = requestRevision(request.min_create_revision), maxCreate = requestRevision(request.max_create_revision);
+    const order = enumValue(request.sort_order, SORT_ORDERS), target = enumValue(request.sort_target, SORT_TARGETS);
+    const filtered = minMod !== 0 || maxMod !== 0 || minCreate !== 0 || maxCreate !== 0;
+    const end = request.range_end;
+    let kvs: KeyValue[], count: number, more: boolean;
+    if (end?.length && !this.staged.size && (revision <= 0 || revision === this.revision) &&
+      (request.count_only || !filtered && target === "KEY" && order !== "DESCEND")) {
+      // The usual read of a range visits only the entries that it returns.
+      const start = keyId(request.key), stop = end.length === 1 && end[0] === 0 ? undefined : keyId(end);
+      count = this.index.count(start, stop);
+      kvs = [];
+      if (!request.count_only && count) {
+        const wanted = limit > 0 ? Math.min(limit, count) : count;
+        this.index.scan(start, stop, (item) => {
+          if (item.live) kvs.push(item.versions[item.versions.length - 1]!.kv);
+          return kvs.length < wanted;
+        });
       }
-      return copy;
-    });
-    return { header: header(this.revision), kvs, more, count };
+      more = !request.count_only && limit > 0 && count > limit;
+    } else {
+      kvs = this.all(request.key, end, revision);
+      count = kvs.length;
+      if (request.count_only) kvs = [];
+      if (filtered) {
+        kvs = kvs.filter((kv) => {
+          const mod = Number(kv.mod_revision), create = Number(kv.create_revision);
+          return (minMod === 0 || mod >= minMod) && (maxMod === 0 || mod <= maxMod) &&
+            (minCreate === 0 || create >= minCreate) && (maxCreate === 0 || create <= maxCreate);
+        });
+      } else if (limit > 0 && kvs.length > limit + 1 && order === "NONE") kvs = kvs.slice(0, limit + 1); // etcd sorts only these.
+      if (kvs.length > 1 && (target !== "KEY" || order === "DESCEND")) sortEntries(kvs, target, order === "DESCEND");
+      more = limit > 0 && kvs.length > limit;
+      if (more) kvs = kvs.slice(0, limit);
+    }
+    if (request.keys_only) kvs = kvs.map((kv) => ({ ...kv, value: EMPTY, ...(target === "VALUE" ? {} : { lease: "0" }) }));
+    return { header: header(this.revision), kvs, more, count: `${count}` as `${bigint}` };
   }
 
   put(request: PutRequest): PutResponse {
-    validatePut(request);
-    const requestedLease = int64(request.lease);
-    if (requestedLease !== 0n && !this.leaseExists(requestedLease)) throw errors.leaseNotFound();
-    const old = this.lookup(request.key);
-    if ((request.ignore_value || request.ignore_lease) && !old) throw errors.keyNotFound();
-    const lease = request.ignore_lease ? int64(old?.lease) : requestedLease;
-    const revision = this.store.revision + 1n;
-    const kv: KeyValue = {
-      key: Buffer.from(request.key),
-      value: Buffer.from(request.ignore_value ? old!.value : request.value ?? []),
-      create_revision: old?.create_revision ?? revision.toString(),
-      mod_revision: revision.toString(), version: (int64(old?.version) + 1n).toString(),
-      lease: lease.toString(),
-    };
+    const id = keyId(request.key), old = this.lookup(id), kv = this.store.entry(request, old);
     this.counts.puts++;
     this.counts.putBytes += kv.key.length + kv.value.length;
-    this.staged.set(keyId(kv.key), kv);
-    this.events.push({ type: "PUT", kv, ...(old === undefined ? {} : { prev_kv: old }) });
-    return { header: header(revision), ...(request.prev_kv && old ? { prev_kv: copyKv(old) } : {}) };
+    this.staged.set(id, kv);
+    this.writes.push({ id, kv, deleted: false });
+    return { header: header(this.revision), ...(request.prev_kv && old ? { prev_kv: old } : {}) };
   }
 
   delete(request: DeleteRequest): DeleteResponse {
     requireKey(request.key);
     this.counts.deletes++;
-    const old = this.all(request.key, request.range_end);
-    const revision = this.store.revision + 1n;
+    const old = this.all(request.key, request.range_end), revision = this.store.current + 1;
     for (const kv of old) {
-      const tombstone: KeyValue = {
-        key: Buffer.from(kv.key), value: Buffer.alloc(0), create_revision: "0",
-        mod_revision: revision.toString(), version: "0", lease: "0",
-      };
-      this.staged.set(keyId(kv.key), undefined);
-      this.events.push({ type: "DELETE", kv: tombstone, prev_kv: kv });
+      const id = keyId(kv.key);
+      this.staged.set(id, undefined);
+      this.writes.push({ id, kv: tombstone(kv.key, revision), deleted: true });
     }
-    return {
-      header: header(this.revision), deleted: String(old.length),
-      prev_kvs: request.prev_kv ? old.map(copyKv) : [],
-    };
+    return { header: header(this.revision), deleted: int64Text(old.length), prev_kvs: request.prev_kv ? old : [] };
   }
 
   plan(request: TxnRequest): PlannedTxn {
     const succeeded = (request.compare ?? []).every((cmp) => {
-      const kvs = this.all(cmp.key, cmp.range_end, this.store.revision);
+      const kvs = this.all(cmp.key, cmp.range_end);
       return kvs.length ? kvs.every((kv) => compareKv(cmp, kv)) : compareKv(cmp, undefined);
     });
     const operations = (succeeded ? request.success : request.failure) ?? [];
@@ -297,14 +300,14 @@ class View {
     for (const op of plan.operations) {
       if (op.kind === "txn") this.check(op.plan);
       else if (op.kind === "range") {
-        const revision = int64(op.request.revision);
-        if (revision === 0n) continue;
-        if (revision > this.store.revision) throw errors.futureRevision();
-        if (revision < this.store.compactRevision) throw errors.compacted();
+        const revision = requestRevision(op.request.revision);
+        if (revision === 0) continue;
+        if (revision > this.store.current) throw errors.futureRevision();
+        if (revision < this.store.compacted) throw errors.compacted();
       } else if (op.kind === "put") {
         const request = op.request, lease = int64(request.lease);
         if (lease !== 0n && !this.leaseExists(lease)) throw errors.leaseNotFound();
-        if ((request.ignore_value || request.ignore_lease) && !this.store.at(keyId(request.key), this.store.revision)) {
+        if ((request.ignore_value || request.ignore_lease) && !this.lookup(keyId(request.key))) {
           throw errors.keyNotFound();
         }
       }
@@ -326,78 +329,53 @@ class View {
 
 export class MvccStore {
   readonly metrics = { ranges: 0, puts: 0, deletes: 0, transactions: 0, putBytes: 0 };
-  private histories = new Map<string, Version[]>();
-  private keys: Buffer[] = [];
-  private eventHistory = new Map<string, WatchEvent[]>();
-  private eventRevisions: bigint[] = [];
-  private listeners = new Set<RevisionListener>();
-  private currentRevision = 1n;
-  private compacted = -1n;
+  /** The latest revision and the last compacted one, as numbers. */
+  current = 1;
+  compacted = -1;
+  private index = new KeyIndex();
+  /** Every stored version in the order of the revisions. Reads of the history and the backend need this order. */
+  private log: Version[] = [];
+  private leases = new Map<string, Set<KeyItem>>();
   private retainedBytes = 0;
-  private liveKeys = 0;
-  private hashes: Array<ReturnType<typeof hashKv>> = [];
-  private compactFinished = -1n;
-  private compactRequested = -1n;
+  private lastWrites = 0;
+  private replayed: { start: number; limit: number; revision: number; compacted: number; events: Array<[bigint, WatchEvent[]]> } | undefined;
+  private changes: { puts: Version[]; deletes: Version[] } | undefined;
+  private hashes: HashResult[] = [];
+  private compactFinished = -1;
+  private readonly compactQueue: Compaction[] = [];
   private compaction: Promise<void> | undefined;
   private compactionController = new AbortController();
-  private readonly compactionWaiters = new Set<{ revision: bigint; resolve: () => void; reject: (error: unknown) => void }>();
+  private readonly compactionWaiters = new Set<{ revision: number; resolve: () => void; reject: (error: unknown) => void }>();
   private readonly compactBatch: number;
   private readonly compactSleep: number;
 
   constructor(private readonly leaseExists: (id: bigint) => boolean = () => false, readonly maxTxnOps = 128,
-    private readonly sharedBuffer = true, compaction: CompactionOptions = {}) {
+    _sharedBuffer = true, compaction: CompactionOptions = {}) {
     this.compactBatch = compaction.batchLimit || 1000;
     this.compactSleep = compaction.sleepMs || 10;
     if (!Number.isSafeInteger(this.compactBatch) || this.compactBatch < 1 || !Number.isSafeInteger(this.compactSleep) ||
-      this.compactSleep < 1 || this.compactSleep > 2_147_483_647) throw new Error("Invalid compaction settings");
+      this.compactSleep < 1 || this.compactSleep > 2_147_483_647) throw new EtcdServerError("INVALID_OPTIONS", "Invalid compaction settings");
   }
 
-  get revision(): bigint { return this.currentRevision; }
-  get compactRevision(): bigint { return this.compacted; }
+  get revision(): bigint { return BigInt(this.current); }
+  get compactRevision(): bigint { return BigInt(this.compacted); }
+  /** The last compaction whose old versions are all removed. */
+  get finishedCompactRevision(): bigint { return BigInt(this.compactFinished); }
   get sizeInBytes(): number { return this.retainedBytes; }
-  get keyCount(): number { return this.liveKeys; }
-  get lastCommitSize(): number { return this.eventHistory.get(this.currentRevision.toString())?.length ?? 0; }
-  ids(): IterableIterator<string> { return this.histories.keys(); }
+  get keyCount(): number { return this.index.live; }
+  get lastCommitSize(): number { return this.lastWrites; }
 
-  private keyPosition(key: Uint8Array): number {
-    let low = 0, high = this.keys.length;
+  /** The position of the first version of this revision or a later one. */
+  private logPosition(revision: number): number {
+    let low = 0, high = this.log.length;
     while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if (Buffer.compare(this.keys[mid]!, key) < 0) low = mid + 1;
-      else high = mid;
+      const middle = (low + high) >>> 1;
+      if (this.log[middle]!.main < revision) low = middle + 1; else high = middle;
     }
     return low;
   }
 
-  *idsInRange(start: Uint8Array, end?: Uint8Array): IterableIterator<string> {
-    if (!end?.length) {
-      const id = keyId(start);
-      if (this.histories.has(id)) yield id;
-      return;
-    }
-    const unbounded = end.length === 1 && end[0] === 0;
-    for (let i = this.keyPosition(start); i < this.keys.length; i++) {
-      const key = this.keys[i]!;
-      if (!unbounded && Buffer.compare(key, end) >= 0) break;
-      yield keyId(key);
-    }
-  }
-
-  at(id: string, revision: bigint): KeyValue | undefined {
-    const versions = this.histories.get(id);
-    if (!versions) return undefined;
-    let low = 0, high = versions.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1;
-      if (int64(versions[mid]!.kv.mod_revision) <= revision) low = mid + 1;
-      else high = mid;
-    }
-    const version = versions[low - 1];
-    return version && !version.deleted ? version.kv : undefined;
-  }
-
-  private observe(view: View): void {
-    const { ranges, puts, deletes, putBytes } = view.counts;
+  private observe({ ranges, puts, deletes, putBytes }: View["counts"]): void {
     this.metrics.ranges += ranges;
     this.metrics.puts += puts;
     this.metrics.deletes += deletes;
@@ -405,169 +383,202 @@ export class MvccStore {
     if (ranges + puts + deletes > 1) this.metrics.transactions++;
   }
 
-  range(request: RangeRequest): RangeResponse {
-    const view = new View(this, this.leaseExists);
-    try { return view.range(request); } finally { this.observe(view); }
+  private request<T>(run: (view: View) => T): T {
+    const view = new View(this, this.index, this.leaseExists);
+    try {
+      const response = run(view);
+      if (view.writes.length) this.commit(view.writes);
+      return response;
+    } finally { this.observe(view.counts); }
   }
 
-  hash(revision = 0n): ReturnType<typeof hashKv> {
-    return this.hashes.find((entry) => entry.hash_revision === revision.toString()) ?? hashKv(this, revision);
-  }
-
-  compactHashes(): ReadonlyArray<ReturnType<typeof hashKv>> {
-    return this.hashes.map((entry) => ({ ...entry }));
-  }
-
-  history(revision = 0n): ReadonlyArray<Version> {
-    const at = revision === 0n ? this.currentRevision : revision;
-    if (at > this.currentRevision) throw errors.futureRevision();
-    if (at > 0n && at < this.compacted) throw errors.compacted();
-    const versions: Version[] = [];
-    for (const history of this.histories.values()) {
-      for (const version of history.slice(compactable(history, this.compacted))) {
-        if (int64(version.kv.mod_revision) <= at) versions.push(version);
-      }
-    }
-    return versions.sort((a, b) => compareNumbers(int64(a.kv.mod_revision), int64(b.kv.mod_revision)) ||
-      a.sub - b.sub || Buffer.compare(a.kv.key, b.kv.key));
-  }
+  range(request: RangeRequest): RangeResponse { return this.request((view) => view.range(request)); }
 
   txn(request: TxnRequest): TxnResponse {
     // The receiving server enforces its configured limit before proposing the transaction.
     // Applying a committed entry must produce the same result on every member.
     validateTxn(request);
-    let readStore: MvccStore = this;
-    if (!this.sharedBuffer && hasWrites(request)) {
-      readStore = new MvccStore(this.leaseExists, this.maxTxnOps);
-      readStore.restore(this.snapshot());
-    }
-    const view = new View(readStore, this.leaseExists);
-    try {
+    return this.request((view) => {
       const plan = view.plan(request);
       view.check(plan);
-      const response = view.execute(plan);
-      if (view.events.length) this.commit(view);
-      return response;
-    } finally { this.observe(view); }
+      return view.execute(plan);
+    });
   }
 
-  put(request: PutRequest): PutResponse {
-    const view = new View(this, this.leaseExists);
-    try {
-      const response = view.put(request);
-      if (view.events.length) this.commit(view);
-      return response;
-    } finally { this.observe(view); }
+  put(request: PutRequest): PutResponse { return this.request((view) => view.put(request)); }
+  delete(request: DeleteRequest): DeleteResponse { return this.request((view) => view.delete(request)); }
+
+  /** The entry that a put creates. */
+  entry(request: PutRequest, old: KeyValue | undefined): KeyValue {
+    validatePut(request);
+    const requested = request.lease === undefined || request.lease === "0" ? 0n : int64(request.lease);
+    if (requested !== 0n && !this.leaseExists(requested)) throw errors.leaseNotFound();
+    if ((request.ignore_value || request.ignore_lease) && !old) throw errors.keyNotFound();
+    const revision = `${this.current + 1}` as `${bigint}`;
+    return {
+      key: old?.key ?? Buffer.from(request.key),
+      value: request.ignore_value ? old!.value : request.value?.length ? Buffer.from(request.value) : EMPTY,
+      create_revision: old?.create_revision ?? revision, mod_revision: revision,
+      version: old ? `${Number(old.version) + 1}` as `${bigint}` : "1",
+      lease: request.ignore_lease ? old!.lease : requested === 0n ? "0" : int64Text(requested),
+    };
   }
 
-  delete(request: DeleteRequest): DeleteResponse {
-    const view = new View(this, this.leaseExists);
-    try {
-      const response = view.delete(request);
-      if (view.events.length) this.commit(view);
-      return response;
-    } finally { this.observe(view); }
+  /** The keys of one lease, or of all leases, in order. */
+  leaseKeys(id?: bigint): Buffer[] {
+    const items = id === undefined ? [...this.leases.values()].flatMap((set) => [...set]) : [...this.leases.get(id.toString()) ?? []];
+    return items.sort((a, b) => a.id < b.id ? -1 : 1).map((item) => item.versions[item.versions.length - 1]!.kv.key);
   }
 
   deleteLease(id: bigint): void {
-    const view = new View(this, this.leaseExists);
-    for (const kv of view.all(Buffer.from([0]), Buffer.from([0]))) {
-      if (int64(kv.lease) === id) view.delete({ key: kv.key });
-    }
-    if (view.events.length) this.commit(view);
-    this.observe(view);
+    const keys = this.leaseKeys(id);
+    this.request((view) => { for (const key of keys) view.delete({ key }); });
   }
 
-  private commit(view: View): void {
-    const revision = this.currentRevision + 1n;
-    for (const [sub, event] of view.events.entries()) {
-      if (event.type === "DELETE") this.liveKeys--;
-      else if (!event.prev_kv) this.liveKeys++;
-      const id = keyId(event.kv.key);
-      let versions = this.histories.get(id);
-      if (!versions) {
-        versions = [];
-        this.keys.splice(this.keyPosition(event.kv.key), 0, Buffer.from(event.kv.key));
+  private commit(writes: ReadonlyArray<{ id: string; kv: KeyValue; deleted: boolean }>): void {
+    this.replayed = undefined;
+    const main = this.current + 1;
+    for (let sub = 0; sub < writes.length; sub++) {
+      const { id, kv, deleted } = writes[sub]!;
+      const version = this.append(this.index.find(id) ?? this.index.insert(id), kv, deleted, main, sub, false);
+      this.changes?.puts.push(version);
+    }
+    this.current = main;
+    this.lastWrites = writes.length;
+  }
+
+  private append(item: KeyItem, kv: KeyValue, deleted: boolean, main: number, sub: number, saved: boolean): Version {
+    const last = item.versions[item.versions.length - 1], previous = last && !last.deleted ? last.kv : undefined;
+    if (last) last.until = main;
+    const version: Version = { item, kv, deleted, main, sub, until: Infinity, previous, saved, dropped: false };
+    item.versions.push(version);
+    this.log.push(version);
+    this.retainedBytes += versionSize(kv);
+    this.index.setLive(item, !deleted);
+    if ((previous?.lease ?? "0") !== kv.lease) {
+      if (previous && previous.lease !== "0") {
+        const attached = this.leases.get(previous.lease);
+        if (attached?.delete(item) && !attached.size) this.leases.delete(previous.lease);
       }
-      versions.push({ kv: copyKv(event.kv), deleted: event.type === "DELETE", sub });
-      this.retainedBytes += versionSize(event.kv);
-      this.histories.set(id, versions);
+      if (kv.lease !== "0") {
+        const attached = this.leases.get(kv.lease);
+        if (attached) attached.add(item); else this.leases.set(kv.lease, new Set([item]));
+      }
     }
-    this.currentRevision = revision;
-    const events = view.events.map(copyEvent);
-    this.eventHistory.set(revision.toString(), events);
-    this.eventRevisions.push(revision);
-    for (const listener of this.listeners) {
-      try { listener(revision, events.map(copyEvent)); } catch { /* A watcher cannot interrupt a commit. */ }
-    }
+    return version;
   }
 
-  subscribe(listener: RevisionListener): () => void {
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+  // History.
+
+  history(revision = 0n): StoredVersion[] {
+    const at = revision === 0n ? this.current : Number(revision);
+    this.checkRevision(at);
+    const versions: StoredVersion[] = [];
+    for (const version of this.log) {
+      if (version.main > at) break;
+      if (version.item && survives(version, this.compacted)) versions.push({ kv: version.kv, deleted: version.deleted, sub: version.sub });
+    }
+    return versions;
   }
 
-  replay(start: bigint): Array<[bigint, WatchEvent[]]> {
-    if (start < this.compacted) throw errors.compacted();
-    let low = 0, high = this.eventRevisions.length;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if (this.eventRevisions[mid]! < start) low = mid + 1;
-      else high = mid;
-    }
-    return this.eventRevisions.slice(low).map((revision) =>
-      [revision, this.eventHistory.get(revision.toString())!.map(copyEvent)]);
+  private checkRevision(revision: number): void {
+    if (revision > this.current) throw errors.futureRevision();
+    if (revision > 0 && revision < this.compacted) throw errors.compacted();
   }
+
+  /** The events of the first `limit` revisions from `start` on, one item for each. Callers share the result and must not change it. */
+  replay(start: bigint, limit = Infinity): ReadonlyArray<[bigint, WatchEvent[]]> {
+    const first = Number(start);
+    if (first < this.compacted) throw errors.compacted();
+    if (first > this.current) return [];
+    const { replayed } = this;
+    if (replayed?.start === first && replayed.limit === limit && replayed.revision === this.current && replayed.compacted === this.compacted) {
+      return replayed.events;
+    }
+    const events: Array<[bigint, WatchEvent[]]> = [];
+    let revision = -1;
+    for (let i = this.logPosition(first); i < this.log.length; i++) {
+      const version = this.log[i]!;
+      if (!version.item) continue;
+      const event = version.main > this.compacted ? toEvent(version) : { type: version.deleted ? "DELETE" as const : "PUT" as const, kv: version.kv };
+      if (version.main === revision) events[events.length - 1]![1].push(event);
+      else {
+        if (events.length === limit) break;
+        revision = version.main;
+        events.push([BigInt(revision), [event]]);
+      }
+    }
+    if (events.length <= 1000) this.replayed = { start: first, limit, revision: this.current, compacted: this.compacted, events };
+    return events;
+  }
+
+  /** etcd's hash of the `key` bucket. `previous` is the compaction before the hashed revision. */
+  private *hashing(log: readonly Version[], end: number, revision: number, previous: number, compacting: boolean): Generator<void, number> {
+    const kept = (version: Version) => version.until > revision && (!version.deleted || compacting && version.main === revision);
+    // etcd includes versions that wait for their removal when no key is left.
+    let skip = false;
+    for (let i = 0; i < end && !skip; i++) skip = kept(log[i]!);
+    let hash = crc32c(Buffer.from("key")), scratch = Buffer.allocUnsafe(4096);
+    for (let i = 0; i < end; i++) {
+      if ((i & 255) === 255) yield;
+      const version = log[i]!;
+      // Some etcd versions remove a deletion at the compacted revision and others keep it, so no hash includes it.
+      if (version.main <= previous && (!survives(version, previous) || skip && !kept(version) || version.deleted && version.main === previous)) continue;
+      hash = crc32c(revisionKey(version.main, version.sub, version.deleted), hash);
+      if (!version.item) continue;
+      const kv = version.deleted ? { ...NO_KEY, key: version.kv.key } : version.kv, size = keyValueSize(kv);
+      if (size > scratch.length) scratch = Buffer.allocUnsafe(size * 2);
+      writeKeyValue(scratch, 0, kv);
+      hash = crc32c(scratch, hash, size);
+    }
+    return hash;
+  }
+
+  /** etcd's `HashKV`. Other work runs in between, so that a large store does not block the member. */
+  async hash(revision = 0n): Promise<HashResult> {
+    const saved = this.hashes.find((entry) => entry.hash_revision === revision.toString());
+    if (saved) return { ...saved };
+    const at = Number(revision) || this.current;
+    this.checkRevision(at);
+    const compacted = this.compacted, run = this.hashing(this.log, this.logPosition(at + 1), at, compacted, false);
+    let step = run.next(), started = performance.now();
+    while (!step.done) {
+      if (performance.now() - started > SLICE_MS) { await nextTurn(); started = performance.now(); }
+      step = run.next();
+    }
+    return { hash: step.value, compact_revision: compacted.toString(), hash_revision: at.toString() };
+  }
+
+  compactHashes(): ReadonlyArray<HashResult> { return this.hashes.map((entry) => ({ ...entry })); }
+
+  // Compaction.
 
   compact(revision: bigint): Header {
-    if (revision > this.currentRevision) throw errors.futureRevision();
-    if (revision <= this.compacted) throw errors.compacted();
-    this.hashes.push(hashKv(this, revision, true));
-    if (this.hashes.length > 10) this.hashes.shift();
+    const at = Number(revision);
+    if (at > this.current) throw errors.futureRevision();
+    if (at <= this.compacted) throw errors.compacted();
+    this.scheduleCompaction(at);
+    return header(this.current);
+  }
+
+  private scheduleCompaction(revision: number, resumed = false): void {
+    this.replayed = undefined;
+    this.compactQueue.push({ revision, previous: this.compacted, resumed });
     this.compacted = revision;
-    for (const [rev, events] of this.eventHistory) {
-      if (int64(rev) < revision) this.eventHistory.delete(rev);
-      else if (int64(rev) === revision) this.eventHistory.set(rev, events.map(({ type, kv }) => ({ type, kv })));
-    }
-    this.eventRevisions = this.eventRevisions.filter((rev) => rev >= revision);
-    this.compactRequested = revision;
     this.startCompaction();
-    return header(this.currentRevision);
   }
 
   private startCompaction(): void {
-    if (this.compaction || this.compactionController.signal.aborted || this.compactFinished >= this.compactRequested) return;
+    if (this.compaction || this.compactionController.signal.aborted || !this.compactQueue.length) return;
     const signal = this.compactionController.signal;
     const task = Promise.resolve().then(async () => {
-      while (!signal.aborted && this.compactFinished < this.compactRequested) {
-        const revision = this.compactRequested, keys = [...this.histories.keys()];
-        let index = 0;
-        while (index < keys.length && !signal.aborted) {
-          let remaining = this.compactBatch;
-          while (index < keys.length && remaining > 0) {
-            const id = keys[index]!, versions = this.histories.get(id);
-            if (!versions) { index++; remaining--; continue; }
-            const count = compactable(versions, revision), remove = Math.min(count, remaining);
-            if (remove) {
-              for (const version of versions.splice(0, remove)) this.retainedBytes -= versionSize(version.kv);
-              if (!versions.length) {
-                this.histories.delete(id);
-                this.keys.splice(this.keyPosition(Buffer.from(id, "base64")), 1);
-              }
-            }
-            remaining -= Math.max(1, remove);
-            if (remove === count) index++;
-          }
-          if (index < keys.length) {
-            try { await sleep(this.compactSleep, undefined, { signal, ref: false }); }
-            catch (error) { if (!signal.aborted) throw error; }
-          }
-        }
-        if (!signal.aborted) {
-          this.compactFinished = revision;
-          for (const waiter of this.compactionWaiters) {
-            if (waiter.revision <= revision) { this.compactionWaiters.delete(waiter); waiter.resolve(); }
-          }
+      while (!signal.aborted && this.compactQueue.length) {
+        await this.runCompaction(this.compactQueue[0]!, signal);
+        if (signal.aborted) return;
+        const { revision } = this.compactQueue.shift()!;
+        this.compactFinished = revision;
+        for (const waiter of this.compactionWaiters) {
+          if (waiter.revision <= revision) { this.compactionWaiters.delete(waiter); waiter.resolve(); }
         }
       }
     }).catch((error: unknown) => {
@@ -584,12 +595,52 @@ export class MvccStore {
     void task.catch(() => {});
   }
 
-  waitCompaction(revision = this.compacted): Promise<void> {
-    if (this.compactFinished >= revision) return Promise.resolve();
-    if (!this.compaction || this.compactionController.signal.aborted || revision > this.compactRequested) {
+  /** Removes what a compaction made unreadable, some versions at a time, and calculates the hash that members compare. */
+  private async runCompaction({ revision, previous, resumed }: Compaction, signal: AbortSignal): Promise<void> {
+    const log = this.log, end = this.logPosition(revision + 1), kept: Version[] = [];
+    const run = this.hashing(log, end, revision, previous, true);
+    let step = run.next(), started = performance.now();
+    while (!step.done) {
+      if (performance.now() - started > SLICE_MS) { await nextTurn(); started = performance.now(); if (signal.aborted) return; }
+      step = run.next();
+    }
+    const pause = async () => {
+      try { await sleep(this.compactSleep, undefined, { signal, ref: false }); }
+      catch (error) { if (!signal.aborted) throw error; }
+    };
+    for (let i = 0; i < end; i++) {
+      if (i && i % this.compactBatch === 0) { await pause(); if (signal.aborted) return; }
+      const version = log[i]!;
+      if (survives(version, revision)) { version.previous = undefined; kept.push(version); }
+      else this.drop(version);
+    }
+    // Writes that arrived in the meantime are at the end of the log.
+    for (let i = end; i < log.length; i++) kept.push(log[i]!);
+    this.log = kept;
+    // A part of what the hash covers was already gone when an interrupted compaction started again. Other members would differ.
+    if (!resumed) this.hashes.push({ hash: step.value, compact_revision: previous.toString(), hash_revision: revision.toString() });
+    if (this.hashes.length > 10) this.hashes.shift();
+  }
+
+  private drop(version: Version): void {
+    version.dropped = true;
+    if (version.saved) this.changes?.deletes.push(version);
+    const item = version.item;
+    if (!item) return;
+    this.retainedBytes -= versionSize(version.kv);
+    const { versions } = item;
+    if (versions.length <= 64 && !item.stale) versions.shift();
+    else if (++item.stale * 2 >= versions.length) { versions.splice(0, item.stale); item.stale = 0; }
+    if (!versions.length) this.index.remove(item);
+  }
+
+  waitCompaction(revision = this.compactRevision): Promise<void> {
+    const wanted = Number(revision);
+    if (this.compactFinished >= wanted) return Promise.resolve();
+    if (!this.compaction || this.compactionController.signal.aborted || wanted > this.compacted) {
       return Promise.reject(new Error("Compaction stopped"));
     }
-    return new Promise((resolve, reject) => this.compactionWaiters.add({ revision, resolve, reject }));
+    return new Promise((resolve, reject) => this.compactionWaiters.add({ revision: wanted, resolve, reject }));
   }
 
   stopCompaction(): void {
@@ -598,37 +649,89 @@ export class MvccStore {
     this.compactionWaiters.clear();
   }
 
+  // The backend file.
+
+  /** Starts to collect the changes for `takeChanges()`. */
+  trackChanges(): void { this.changes ??= { puts: [], deletes: [] }; }
+
+  get hasChanges(): boolean { return Boolean(this.changes && (this.changes.puts.length || this.changes.deletes.length)); }
+
+  /** The changes of the `key` bucket since the last call, in the order of the bucket. */
+  takeChanges(): RevisionChange[] {
+    const changes = this.changes;
+    if (!changes) return [];
+    this.changes = { puts: [], deletes: [] };
+    const { deletes } = changes, puts = changes.puts.filter((version) => !version.dropped);
+    const result: RevisionChange[] = [];
+    if (deletes.length) deletes.sort((a, b) => a.main - b.main || a.sub - b.sub);
+    let next = 0;
+    for (const version of puts) {
+      while (next < deletes.length && (deletes[next]!.main - version.main || deletes[next]!.sub - version.sub) < 0) result.push(removal(deletes[next++]!));
+      version.saved = true;
+      result.push({ key: revisionKey(version.main, version.sub, version.deleted),
+        value: version.deleted ? encodeTombstone(version.kv.key) : encodeKeyValue(version.kv) });
+    }
+    while (next < deletes.length) result.push(removal(deletes[next++]!));
+    return result;
+  }
+
+  // Loading.
+
+  private reset(): void {
+    this.stopCompaction();
+    this.compactionController = new AbortController();
+    this.compaction = undefined;
+    this.compactQueue.length = 0;
+    this.hashes = [];
+    this.index = new KeyIndex();
+    this.log = [];
+    this.leases = new Map();
+    this.retainedBytes = 0;
+    this.lastWrites = 0;
+    this.replayed = undefined;
+    if (this.changes) this.changes = { puts: [], deletes: [] };
+  }
+
+  /**
+   * Replaces the contents. The versions come in the order of their revisions, and `saved` tells whether the backend file
+   * has them. A version without a key only marks a revision, as `etcdutl snapshot restore --bump-revision` writes it.
+   */
+  load(versions: Iterable<{ kv?: KeyValue; deleted: boolean; main: number; sub: number }>, revision: number, compacted: number,
+    finished = compacted, saved = false): void {
+    this.reset();
+    let latest = 1;
+    for (const { kv, deleted, main, sub } of versions) {
+      if (kv) {
+        const id = keyId(kv.key);
+        this.append(this.index.find(id) ?? this.index.insert(id), kv, deleted, main, sub, saved);
+      } else this.log.push({ item: undefined, kv: NO_KEY, deleted: false, main, sub, until: main, previous: undefined, saved, dropped: false });
+      latest = main;
+    }
+    this.current = Math.max(latest, revision, compacted);
+    this.compacted = finished;
+    this.compactFinished = finished;
+    if (compacted > finished) this.scheduleCompaction(compacted, true);
+  }
+
   snapshot(): MvccSnapshot {
+    const entries: MvccSnapshot["entries"] = [];
+    this.index.scan("", undefined, (item) => {
+      const kept = item.versions.filter((version) => !version.dropped && survives(version, this.compacted));
+      if (kept.length) entries.push([Buffer.from(item.id, "latin1").toString("base64"), kept.map(({ kv, deleted, sub }) => ({ kv, deleted, sub }))]);
+    });
     return {
-      revision: this.currentRevision.toString(), compactRevision: this.compacted.toString(),
-      entries: [...this.histories].flatMap(([id, versions]): MvccSnapshot["entries"] => {
-        const kept = versions.slice(compactable(versions, this.compacted));
-        return kept.length ? [[id, kept.map((v) => ({ ...v, kv: copyKv(v.kv) }))]] : [];
-      }),
-      events: [...this.eventHistory].map(([rev, events]) => [rev, events.map(copyEvent)]),
+      revision: this.current.toString(), compactRevision: this.compacted.toString(), entries,
+      events: this.compacted > this.current ? [] : this.replay(BigInt(Math.max(0, this.compacted))).map(([revision, events]) => [revision.toString(), [...events]]),
     };
   }
 
   restore(snapshot: MvccSnapshot): void {
-    this.stopCompaction();
-    this.compactionController = new AbortController();
-    this.compaction = undefined;
-    this.hashes = [];
-    this.currentRevision = int64(snapshot.revision);
-    this.compacted = int64(snapshot.compactRevision);
-    this.compactFinished = this.compacted;
-    this.compactRequested = this.compacted;
-    this.histories = new Map(snapshot.entries.map(([id, versions]) =>
-      [id, versions.map((v) => ({ ...v, sub: v.sub ?? 0, kv: copyKv(v.kv) }))]));
-    this.keys = [...this.histories.values()].filter((versions) => versions.length > 0)
-      .map((versions) => Buffer.from(versions[0]!.kv.key)).sort(Buffer.compare);
-    this.retainedBytes = 0;
-    this.liveKeys = 0;
-    for (const versions of this.histories.values()) {
-      for (const version of versions) this.retainedBytes += versionSize(version.kv);
-      if (versions.length && !versions.at(-1)?.deleted) this.liveKeys++;
-    }
-    this.eventHistory = new Map(snapshot.events.map(([rev, events]) => [rev, events.map(copyEvent)]));
-    this.eventRevisions = [...this.eventHistory.keys()].map(BigInt).sort(compareNumbers);
+    const versions = snapshot.entries.flatMap(([, history]) => history.map(({ kv, deleted, sub = 0 }) =>
+      ({ kv: { ...kv, key: Buffer.from(kv.key), value: Buffer.from(kv.value) }, deleted, sub, main: safeRevision(kv.mod_revision) })));
+    versions.sort((a, b) => a.main - b.main || a.sub - b.sub || Buffer.compare(a.kv.key, b.kv.key));
+    const revision = safeRevision(snapshot.revision), marker = revision > Math.max(1, versions.at(-1)?.main ?? 0);
+    this.load(marker ? [...versions, { main: revision, sub: 0, deleted: false }] : versions, revision, safeRevision(snapshot.compactRevision));
   }
 }
+
+function removal(version: Version): RevisionChange { return { key: revisionKey(version.main, version.sub, version.deleted) }; }

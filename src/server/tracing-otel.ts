@@ -4,13 +4,14 @@ import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } 
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-grpc";
 import { defaultResource, resourceFromAttributes } from "@opentelemetry/resources";
 import { BasicTracerProvider, BatchSpanProcessor, ParentBasedSampler, TraceIdRatioBasedSampler } from "@opentelemetry/sdk-trace-base";
+import { EtcdError, EtcdServerError } from "../core/errors.js";
 import type { DistributedTracingOptions, TraceEngine, TraceScope } from "./tracing.js";
 
 export function createTraceEngine(options: DistributedTracingOptions): TraceEngine {
   const address = options.address ?? "localhost:4317";
-  const endpoint = new URL(address.includes("://") ? address : "http://" + address);
-  if (!endpoint.hostname || endpoint.username || endpoint.password || endpoint.pathname !== "/" || endpoint.search || endpoint.hash) {
-    throw new Error("Invalid tracing address");
+  const full = address.includes("://") ? address : "http://" + address, endpoint = URL.canParse(full) ? new URL(full) : undefined;
+  if (!endpoint?.hostname || endpoint.username || endpoint.password || endpoint.pathname !== "/" || endpoint.search || endpoint.hash) {
+    throw new EtcdServerError("INVALID_OPTIONS", "Invalid tracing address: " + address);
   }
   endpoint.protocol = "http:";
   const resource = defaultResource().merge(resourceFromAttributes({ "service.name": options.serviceName ?? "etcd",
@@ -32,7 +33,7 @@ export function createTraceEngine(options: DistributedTracingOptions): TraceEngi
         if (ended) return;
         ended = true;
         if (server) {
-          const code = error && typeof error === "object" && "code" in error && typeof error.code === "number" ? error.code : error ? 2 : 0;
+          const code = error instanceof EtcdError ? error.status : error && typeof error === "object" && "code" in error && typeof error.code === "number" ? error.code : error ? 2 : 0;
           span.setAttribute("rpc.grpc.status_code", code);
           if (code) span.setStatus({ code: SpanStatusCode.ERROR });
         } else if (error) span.setStatus({ code: SpanStatusCode.ERROR });

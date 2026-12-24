@@ -1,9 +1,17 @@
+import { EtcdServerError } from "../core/errors.js";
+
+/** Where traces go, and how many. */
 export interface DistributedTracingOptions {
-  enabled?: boolean;
-  address?: string;
-  serviceName?: string;
-  instanceId?: string;
-  samplingRatePerMillion?: number;
+  /** Default: `false`. */
+  enabled?: boolean | undefined;
+  /** The gRPC address of the collector. Default: `localhost:4317`. */
+  address?: string | undefined;
+  /** The name of the service in the traces. Default: `etcd`. */
+  serviceName?: string | undefined;
+  /** Tells the members apart in the traces. */
+  instanceId?: string | undefined;
+  /** How many of a million requests are traced, unless the caller has decided already. Default: 0. */
+  samplingRatePerMillion?: number | undefined;
 }
 
 export interface TraceScope {
@@ -24,7 +32,7 @@ export class ServerTracing {
   constructor(private readonly options: DistributedTracingOptions = {}) {
     this.enabled = options.enabled ?? false;
     const rate = options.samplingRatePerMillion ?? 0;
-    if (this.enabled && (!Number.isSafeInteger(rate) || rate < 0 || rate > 1_000_000)) throw new Error("Invalid tracing sampling rate");
+    if (this.enabled && (!Number.isSafeInteger(rate) || rate < 0 || rate > 1_000_000)) throw new EtcdServerError("INVALID_OPTIONS", "Invalid tracing sampling rate");
   }
 
   async start(): Promise<void> {

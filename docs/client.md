@@ -2,14 +2,14 @@
 
 ## Keys and transactions
 
-Keys and values accept strings or `Uint8Array`. Reads return buffers. Revisions, lease IDs, and other 64-bit values are returned as decimal strings; requests accept strings, bigint, or safe integers.
+Keys and values accept strings or `Uint8Array`. Reads return buffers, or [text and JSON](#text-and-json-values) with the `as` option. Revisions, lease IDs, and other 64-bit values are returned as decimal strings; requests accept the same strings, bigint, or safe integers. Calculate with `BigInt(revision) + 1n`. TypeScript rejects `revision + 1`, which would append a digit.
 
 ~~~ts
 import { EtcdClient, compare, op } from "etcd-typescript";
 
 const client = new EtcdClient({ endpoints: ["http://127.0.0.1:2379"] });
 try {
-  const current = await client.range({ key: Buffer.from("/app/config") });
+  const current = await client.range("/app/config");
   const revision = current.kvs[0]?.mod_revision ?? "0";
   const updated = await client.transaction()
     .if(compare("/app/config", "MOD", "EQUAL", revision))
@@ -17,14 +17,84 @@ try {
     .else(op.range("/app/config"))
     .commit();
 
+  if (!updated.succeeded) {
+    console.log("changed in the meantime:", updated.responses[0].response_range.kvs[0]?.value.toString());
+  }
+
   const entries = await client.getPrefix("/app/");
-  console.log(updated.succeeded, entries.kvs.length);
+  console.log(entries.kvs.length);
 } finally {
   client.close();
 }
 ~~~
 
-`range` supports historical revisions, sorting, limits, revision filters, and key or count projections. `put` and `delete` can return previous values. `compact` removes history through a revision. `rangeStream` yields partial responses on servers that support the v3.7 stream.
+`compare(key, target, result, value)` takes text or bytes for the `VALUE` target and a 64-bit integer for `VERSION`, `CREATE`, `MOD`, and `LEASE`. A key that does not exist counts as 0, so `compare(key, "CREATE", "EQUAL", 0)` means "the key is missing".
+
+`succeeded` tells which operations ran. `responses` lists their results in the same order, typed by the operations of the chain. To add operations in a loop, annotate the variable as `Transaction` and check each response for the field it carries. A transaction runs only when you call `commit()`.
+
+## Text and JSON values
+
+Pass `as` to `get`, `range`, `getPrefix`, `watch`, `leader`, or `observe` to choose what comes back. Keys are strings with each choice.
+
+| `as` | Type of the value |
+| --- | --- |
+| not set | `Buffer`, and the key is a `Buffer` too |
+| `"text"` | `string` |
+| `"json"` | `unknown`, parsed |
+| a schema | the output type of the schema |
+
+~~~ts
+import { z } from "zod";
+
+const Job = z.object({ state: z.enum(["queued", "done"]), attempts: z.number() });
+
+await client.put("/jobs/1", JSON.stringify({ state: "queued", attempts: 0 }));
+const job = await client.get("/jobs/1", { as: Job });
+console.log(job?.state, job?.attempts);
+
+for await (const { events = [] } of client.watch("/jobs/", { prefix: true, as: Job })) {
+  for (const event of events) {
+    if (event.type === "PUT") console.log(event.kv.key, event.kv.value.state);
+    else console.log(event.kv.key, "was deleted");
+  }
+}
+~~~
+
+A schema comes from Zod, Valibot, ArkType, or another library that follows Standard Schema. A function that returns the checked value works as well. A value that is not JSON or does not fit the schema throws `InvalidValueError` with its `code`, `key`, `revision`, and `issues`. The value itself stays out of the error because it can be a secret. The error ends a watch after the changes before it have arrived. To skip the value, together with later changes from the same transaction, watch again with `startRevision: BigInt(error.revision) + 1n`.
+
+## Options
+
+Each call takes one options object with camelCase names. It also holds `signal` and `timeoutMs`.
+
+~~~ts
+const lease = await client.grantLease(60);
+await client.put("/jobs/1", "queued", { lease, previous: true });
+
+const newest = await client.range("/jobs/", {
+  prefix: true,
+  sortTarget: "MOD",
+  sortOrder: "DESCEND",
+  limit: 10,
+  timeoutMs: 2000,
+});
+for (const kv of newest.kvs) console.log(kv.key.toString(), kv.mod_revision);
+
+await client.delete("/jobs/", { prefix: true });
+~~~
+
+| Call | Options besides `signal` and `timeoutMs` |
+| --- | --- |
+| `get` | `as`, `revision`, `serializable` |
+| `range`, `rangeStream` | `as` (`range` only), `prefix`, `rangeEnd`, `limit`, `sortTarget`, `sortOrder`, `keysOnly`, `countOnly`, `revision`, `serializable`, `minModRevision`, `maxModRevision`, `minCreateRevision`, `maxCreateRevision` |
+| `getPrefix` | as `range`, without `prefix` and `rangeEnd` |
+| `put` | `lease`, `previous`, `ignoreValue`, `ignoreLease` |
+| `delete` | `prefix`, `rangeEnd`, `previous` |
+| `compact` | `physical` |
+| `grantLease` | `id` |
+
+`op.range`, `op.put`, and `op.delete` accept the same names inside a transaction, and `compare` accepts `prefix` and `rangeEnd` as a last argument. Responses keep the protobuf field names, such as `prev_kv` and `mod_revision`.
+
+`compact` removes history through a revision. `rangeStream` yields partial responses on servers that support the v3.7 stream.
 
 ## Watches and leases
 
@@ -55,7 +125,27 @@ try {
 }
 ~~~
 
-Sessions renew their leases. `client.election(name, session)` provides campaign, proclaim, leader, observe, and resign operations. Pass `timeoutMs` or a signal to `lock` and `campaign` to bound acquisition time. Use `grantLease` to create a lease, then call its `keepAlive` or `revoke` method. The client also provides `leaseTimeToLive`, `listLeases`, and `revokeLease`.
+With `await using`, the end of the block releases the lock and closes the session:
+
+~~~ts
+await using session = await client.session(30);
+await using mutex = client.mutex("/locks/config", session);
+await mutex.lock();
+~~~
+
+A lock belongs to the session, so two mutexes with the same name and session hold it together, and it is free after both released it. `mutex.held` tells whether the lock is still yours. To write only while you hold it, let etcd check the ownership in the same transaction:
+
+~~~ts
+const result = await client.transaction()
+  .if(mutex.isOwner())
+  .then(op.put("/app/config", "ready"))
+  .commit();
+if (!result.succeeded) throw new Error("The lock was lost");
+~~~
+
+Sessions renew their leases. When etcd cannot be reached for as long as the lease lasts, another client can take the lock. `session.signal` aborts at that moment, so pass it to work that needs the lock.
+
+`client.election(name, session)` provides campaign, proclaim, leader, observe, and resign operations. Pass `timeoutMs` or a signal to `lock` and `campaign` to bound acquisition time. Use `grantLease` to create a lease, then call its `keepAlive` or `revoke` method. The client also provides `leaseTimeToLive`, `listLeases`, and `revokeLease`.
 
 ## Administration
 
@@ -86,6 +176,35 @@ try {
 
 Pass an abort signal or `timeoutMs` to set the stream lifetime. Omit `timeoutMs` to keep the stream open until it is closed or canceled.
 
+## Errors
+
+A failed call throws an `EtcdError`. Its `code` is a name, `status` is the number of the gRPC status, and the stack leads to the line that made the call.
+
+~~~ts
+import { EtcdError } from "etcd-typescript";
+
+try {
+  await client.put("/jobs/1", "queued", { lease: savedLease });
+} catch (error) {
+  if (error instanceof EtcdError && error.code === "NOT_FOUND") console.log("The lease has ended");
+  else throw error;
+}
+~~~
+
+| `code` | Meaning |
+| --- | --- |
+| `INVALID_ARGUMENT` | Wrong options, an empty key, or a wrong user name or password |
+| `UNAVAILABLE` | No endpoint could be reached, or the cluster has no leader |
+| `DEADLINE_EXCEEDED` | `timeoutMs` passed. A write may still have taken effect |
+| `CANCELLED` | The signal was aborted. `cause` holds its reason |
+| `NOT_FOUND` | The lease or the member does not exist |
+| `OUT_OF_RANGE` | The revision was compacted or lies in the future |
+| `FAILED_PRECONDITION` | The current state does not allow the call, for example because the session of a lock has ended |
+| `PERMISSION_DENIED`, `UNAUTHENTICATED` | The user may not access the key, or the token is not valid |
+| `RESOURCE_EXHAUSTED` | The storage quota is used up, or a message is too large |
+
+`CompactedError` from a watch is an `EtcdError` with the compacted `revision`. `InvalidValueError` reports a stored value that does not fit the `as` option.
+
 ## Connections
 
 Provide multiple endpoints for failover. Unary reads can retry across endpoints; writes return an error when their outcome is uncertain. Options on individual calls accept `signal` and `timeoutMs`.
@@ -103,4 +222,4 @@ const client = new EtcdClient({
 });
 ~~~
 
-TLS credentials are buffers containing PEM data. Username and password authentication obtains and refreshes tokens as needed. Close the client after use.
+TLS credentials are buffers containing PEM data. Username and password authentication obtains and refreshes tokens as needed. Close the client after use, or create it with `await using`.

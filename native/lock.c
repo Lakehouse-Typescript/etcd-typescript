@@ -54,6 +54,36 @@ static napi_value lock_file(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// bbolt locks its file this way, so etcd and etcdutl cannot open the database of a running member.
+static napi_value lock_database(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1], result;
+  int32_t fd;
+  napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+  if (argc != 1 || napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0) {
+    napi_throw_type_error(env, NULL, "A file descriptor is required");
+    return NULL;
+  }
+#ifdef _WIN32
+  OVERLAPPED overlap = {0};
+  overlap.Offset = 0xffffffff;
+  overlap.OffsetHigh = 0xffffffff;
+  HANDLE handle = (HANDLE)_get_osfhandle(fd);
+  if (handle == INVALID_HANDLE_VALUE || !LockFileEx(handle,
+      LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlap)) {
+    napi_throw_error(env, "ELOCKED", "The database is locked");
+    return NULL;
+  }
+#else
+  if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    napi_throw_error(env, "ELOCKED", strerror(errno));
+    return NULL;
+  }
+#endif
+  napi_get_undefined(env, &result);
+  return result;
+}
+
 static napi_value descriptor_limit(napi_env env, napi_callback_info info) {
   napi_value result;
   double limit;
@@ -154,6 +184,8 @@ static napi_value init(napi_env env, napi_value exports) {
   napi_value fn;
   napi_create_function(env, "lock", NAPI_AUTO_LENGTH, lock_file, NULL, &fn);
   napi_set_named_property(env, exports, "lock", fn);
+  napi_create_function(env, "lockDatabase", NAPI_AUTO_LENGTH, lock_database, NULL, &fn);
+  napi_set_named_property(env, exports, "lockDatabase", fn);
   napi_create_function(env, "fdLimit", NAPI_AUTO_LENGTH, descriptor_limit, NULL, &fn);
   napi_set_named_property(env, exports, "fdLimit", fn);
   napi_create_function(env, "pinFile", NAPI_AUTO_LENGTH, pin_file, NULL, &fn);

@@ -1,5 +1,5 @@
 import type { AuthCommand, AuthIdentity, Permission } from "../core/auth.js";
-import type { RangeRequest, PutRequest, DeleteRequest, TxnRequest } from "../core/messages.js";
+import type { RangeRequest, RequestOp, PutRequest, DeleteRequest, TxnRequest } from "../core/messages.js";
 import type { Command, Entry } from "../core/state.js";
 import { decodeMessage, encodeMessage } from "../protocol/schema.js";
 import { encodeBytes, encodeVarints, readFields, wireBytes, wireNumber } from "../protocol/wire.js";
@@ -34,20 +34,19 @@ function authRequest(command: AuthCommand): [number, Record<string, unknown>] {
   }
 }
 
-export function encodeInternalRequest(entry: Entry, id = "0"): Buffer {
-  const command = entry.command;
+/** The part of a request after its header. The header has the ID and the user of the request. */
+export function encodeRequestBody({ command }: Entry): Buffer {
   let field: number, body: Record<string, unknown>;
   if (command.kind === "downgrade" || command.kind === "clusterVersion") {
-    const header = encodeBytes(100, encodeVarints([[1, BigInt(id)]]));
     const version = command.version ? encodeBytes(command.kind === "downgrade" ? 2 : 1, Buffer.from(command.version)) : Buffer.alloc(0);
     const enabled = command.kind === "downgrade" && command.enabled ? encodeVarints([[1, 1n]]) : Buffer.alloc(0);
-    return Buffer.concat([header, encodeBytes(command.kind === "downgrade" ? 1302 : 1300, Buffer.concat([enabled, version]))]);
+    return encodeBytes(command.kind === "downgrade" ? 1302 : 1300, Buffer.concat([enabled, version]));
   }
   switch (command.kind) {
-    case "range": field = 3; body = { ...command.request }; break;
-    case "put": field = 4; body = { ...command.request }; break;
-    case "delete": field = 5; body = { ...command.request }; break;
-    case "txn": field = 6; body = { ...command.request }; break;
+    case "range": field = 3; body = command.request as object as Record<string, unknown>; break;
+    case "put": field = 4; body = command.request as object as Record<string, unknown>; break;
+    case "delete": field = 5; body = command.request as object as Record<string, unknown>; break;
+    case "txn": field = 6; body = command.request as object as Record<string, unknown>; break;
     case "compact": field = 7; body = { revision: command.revision }; break;
     case "leaseGrant": field = 8; body = { ID: command.id, TTL: command.ttl }; break;
     case "leaseRevoke": case "leaseExpire": field = 9; body = { ID: command.id }; break;
@@ -56,10 +55,17 @@ export function encodeInternalRequest(entry: Entry, id = "0"): Buffer {
     case "barrier": return Buffer.alloc(0);
     case "leaseRenew": throw new Error("Lease renewal is handled by the leader");
   }
-  const identity = entry.identity;
-  const header = Buffer.concat([encodeVarints([[1, BigInt(id)], [3, BigInt(identity?.revision ?? "0")]]),
-    ...(identity?.name ? [encodeBytes(2, Buffer.from(identity.name))] : [])]);
-  return Buffer.concat([encodeBytes(100, header), encodeBytes(field, encodeMessage("etcdserverpb." + names[field]!, body))]);
+  return encodeBytes(field, encodeMessage("etcdserverpb." + names[field]!, body));
+}
+
+export function encodeRequestHeader({ command: { kind }, identity }: Entry, id: string): Buffer {
+  const user = kind === "downgrade" || kind === "clusterVersion" ? undefined : identity;
+  return encodeBytes(100, Buffer.concat([encodeVarints([[1, BigInt(id)], [3, BigInt(user?.revision ?? "0")]]),
+    ...(user?.name ? [encodeBytes(2, Buffer.from(user.name))] : [])]));
+}
+
+export function encodeInternalRequest(entry: Entry, id = "0", body = encodeRequestBody(entry)): Buffer {
+  return body.length ? Buffer.concat([encodeRequestHeader(entry, id), body]) : body;
 }
 
 function range(r: Record<string, any>): RangeRequest { return { ...r, key: Buffer.from(r.key ?? []) }; }
@@ -71,7 +77,7 @@ function txn(r: Record<string, any>): TxnRequest {
     ...(op.request_put ? { request_put: put(op.request_put) } : {}),
     ...(op.request_delete_range ? { request_delete_range: del(op.request_delete_range) } : {}),
     ...(op.request_txn ? { request_txn: txn(op.request_txn) } : {}),
-  }));
+  }) as object as RequestOp);
   return { compare: (r.compare ?? []).map((c: Record<string, any>) => ({ ...c, key: Buffer.from(c.key ?? []) })),
     success: ops(r.success), failure: ops(r.failure) };
 }

@@ -1,11 +1,19 @@
-import { randomBytes } from "node:crypto";
+import { randomFillSync } from "node:crypto";
 import type { AuthIdentity } from "../core/auth.js";
 import { EtcdError, RpcCode } from "../core/errors.js";
 import { decodeConfChange, encodeConfChange, type RaftWireEntry } from "./codec.js";
 import { decodeInternalRequest, encodeAnnouncement, encodeAuthentication, encodeInternalRequest, encodeLeaseCheckpoint } from "./requests.js";
 import type { Configuration, LogEntry, LogValue, Member } from "./types.js";
 
-function requestId(): string { return (randomBytes(8).readBigUInt64BE() & ((1n << 63n) - 1n) || 1n).toString(); }
+const randomPool = Buffer.alloc(4096);
+let randomOffset = randomPool.length;
+
+function requestId(): string {
+  if (randomOffset === randomPool.length) { randomFillSync(randomPool); randomOffset = 0; }
+  const id = randomPool.readBigUInt64BE(randomOffset) & ((1n << 63n) - 1n);
+  randomOffset += 8;
+  return (id || 1n).toString();
+}
 
 export function memberContext(member: Member, promote = false): Buffer {
   const id = BigInt(member.id).toString();
@@ -19,14 +27,16 @@ export function bootstrapWire(member: Member): NonNullable<LogEntry["wire"]> {
   return { type: 1, data: encodeConfChange({ type: 0, nodeId: member.id, id: "0", context: memberContext(member) }) };
 }
 
-export function encodeLogValue(value: LogValue, current: Configuration, internalIdentity?: AuthIdentity, id = requestId()): NonNullable<LogEntry["wire"]> {
+/** `body` is the encoded request of a command when the caller already has it. */
+export function encodeLogValue(value: LogValue, current: Configuration, internalIdentity?: AuthIdentity, id = requestId(),
+  body?: Buffer): NonNullable<LogEntry["wire"]> {
   if (value.kind === "noop") return { type: 0, data: Buffer.alloc(0) };
   if (value.kind === "authenticate") return { type: 0, data: encodeAuthentication(value.name, value.prefix, id) };
   if (value.kind === "announce") return { type: 0, data: encodeAnnouncement(value.memberId, value.name, value.clientUrls, id) };
   if (value.kind === "checkpoint") return { type: 0, data: encodeLeaseCheckpoint(value.checkpoints, id) };
   if (value.kind === "command") {
     const entry = value.entry.command.kind === "leaseExpire" && internalIdentity ? { ...value.entry, identity: internalIdentity } : value.entry;
-    return { type: 0, data: encodeInternalRequest(entry, id) };
+    return { type: 0, data: encodeInternalRequest(entry, id, body) };
   }
   if (value.kind !== "configuration") throw new Error("A received Raft entry must retain its original bytes");
   const change = value.change;

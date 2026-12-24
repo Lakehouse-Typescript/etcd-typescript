@@ -1,28 +1,44 @@
-import { EventEmitter } from "node:events";
-import { EtcdError, RpcCode } from "../core/errors.js";
+import { EtcdError, RpcCode, EtcdServerError } from "../core/errors.js";
 import { EtcdState } from "../core/state.js";
 import { DEFAULT_BACKEND_QUOTA_BYTES } from "../core/quota.js";
 import type { Histogram } from "../core/metrics.js";
 import { tokenProvider, type AuthTokenOptions, type TokenProvider } from "../core/tokens.js";
-import { encodeInternalRequest } from "./requests.js";
-import { RaftStorage } from "./storage.js";
+import { encodeRequestBody, encodeRequestHeader } from "./requests.js";
+import { RaftStorage, type SnapshotPosition } from "./storage.js";
+import { exportEtcdSnapshot } from "../storage/export.js";
 import { applyConfChange, bootstrapWire, decodeLogEntry, encodeLogValue, memberContext } from "./log-codec.js";
 import { decodeConfChange, encodeConfChange, type RaftWireEntry } from "./codec.js";
 import type { FreelistType } from "../storage/bolt.js";
 import type {
   AppendRequest, AppendResponse, Configuration, HardState, LogEntry, LogValue, Member,
-  NodeIdentity, Operation, PeerTransport, ProposalResult, Snapshot, SnapshotRequest,
+  NodeIdentity, OpenBackend, Operation, PeerTransport, ProposalResult, ReceivedSnapshot, Snapshot,
   SnapshotResponse, VoteRequest, VoteResponse,
 } from "./types.js";
 
 type Role = "follower" | "candidate" | "leader";
 const PEER_PROBE_INTERVAL_MS = 500;
 const RECONFIG_HEALTH_INTERVAL_MS = 5000;
+const MAX_APPEND_ENTRIES = 1024;
+const MAX_APPEND_BYTES = 1024 * 1024;
+// Applied writes only need their original wire bytes for replication. Decode on
+// demand for transports that also consume the structured command.
+function appliedEntry(entry: LogEntry): LogEntry {
+  if (!entry.wire || entry.value.kind !== "command") return entry;
+  const kind = entry.value.entry.command.kind;
+  if (kind !== "put" && kind !== "txn") return entry;
+  const { index, term, wire, requestId } = entry;
+  return {
+    index, term, wire, ...(requestId ? { requestId } : {}),
+    get value() { return decodeLogEntry({ index, term, ...wire }).value; },
+  };
+}
+
 interface Pending {
   resolve: (result: ProposalResult) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 }
+interface AppliedWaiter { index: number; resolve: () => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
 
 export interface RaftOptions {
   directory: string;
@@ -104,6 +120,38 @@ function validateConfig(config: Configuration): void {
   }
 }
 
+function isReconfiguration({ value }: LogEntry): boolean { return value.kind === "configuration" || value.kind === "confChange"; }
+
+function unavailable(): EtcdError { return new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable"); }
+function storageFailure(): EtcdError { return new EtcdError(RpcCode.Unavailable, "etcdserver: storage failure, restart required"); }
+
+/**
+ * Lets concurrent calls share one run. A call never joins a run that started before it, because that run can miss
+ * what the caller has to see. It does not wait much longer than `patienceMs` for a run that hangs.
+ */
+class SharedRun<T> {
+  private running: Promise<unknown> | undefined;
+  private waiting: Promise<T> | undefined;
+  constructor(private readonly run: () => Promise<T>, private readonly patienceMs: number) {}
+
+  call(): Promise<T> {
+    if (this.waiting) return this.waiting;
+    if (!this.running) return this.start();
+    const { running } = this;
+    return this.waiting = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, this.patienceMs);
+      void running.then(() => { clearTimeout(timer); resolve(); });
+    }).then(() => { this.waiting = undefined; return this.start(); });
+  }
+
+  private start(): Promise<T> {
+    const result = this.run(), running = this.running = result.then(() => {}, () => {}).then(() => {
+      if (this.running === running) this.running = undefined;
+    });
+    return result;
+  }
+}
+
 export function exceedsRequestLimit(applied: number, committed: number, priorityEnabled: boolean, leaseRevoke: boolean): boolean {
   const limit = priorityEnabled && leaseRevoke ? 10_000 : 5_000;
   return committed > applied + limit;
@@ -121,11 +169,14 @@ export class Raft {
   readonly id: string;
   readonly clusterId: string;
   private readonly storage: RaftStorage;
-  private readonly events = new EventEmitter();
+  private readonly appliedListeners = new Set<() => void>();
+  private readonly fatalListeners = new Set<(error: unknown) => void>();
+  private readonly appliedWaiters = new Set<AppliedWaiter>();
   private retiring = false;
   private hard: HardState;
   private entries: LogEntry[];
-  private snap: Snapshot | undefined;
+  /** The last snapshot in the WAL. `entries` follow `logBase`, which can be earlier, so that slow members can catch up. */
+  private snap: { index: number; term: number } | undefined;
   private logBase = 0;
   private logBaseTerm = 0;
   private config: Configuration;
@@ -161,6 +212,8 @@ export class Raft {
   private readonly next = new Map<string, number>();
   private readonly matched = new Map<string, number>();
   private readonly replicating = new Set<string>();
+  /** The busy members with a heartbeat on its way. */
+  private readonly contacting = new Set<string>();
   private readonly expiring = new Map<string, number>();
   private readonly leaseCheckpoints = new Map<string, number>();
   private readonly leaseCheckpointInterval: number;
@@ -178,6 +231,19 @@ export class Raft {
   private readonly strictReconfigCheck: boolean;
   private readonly log: NonNullable<RaftOptions["log"]>;
   private backendPending = 0;
+  /** The WAL write that runs, and the one that starts after it. */
+  private flushing: Promise<void> | undefined;
+  private nextFlush: Promise<void> | undefined;
+  private durableTerm: number;
+  private replicationScheduled = false;
+  /** Operations on the backend file run one after another. */
+  private backendQueue: Promise<void> = Promise.resolve();
+  private backendOperations = 0;
+  private nextCommit: Promise<void> | undefined;
+  private snapshotTask: Promise<void> | undefined;
+  private closed: Promise<void> | undefined;
+  private readonly readIndexes: SharedRun<number>;
+  private readonly localReads: SharedRun<void>;
 
   constructor(private readonly options: RaftOptions) {
     validateConfig(options.identity.genesis);
@@ -200,7 +266,7 @@ export class Raft {
       !Number.isSafeInteger(maxTxnOps) || maxTxnOps < 0 || !Number.isSafeInteger(maxSnapshots) || maxSnapshots < 0 ||
       !Number.isSafeInteger(maxWals) || maxWals < 0 || !Number.isSafeInteger(progressInterval) || progressInterval < 0 ||
       !Number.isSafeInteger(this.maxLearners) || this.maxLearners < 0 ||
-      progressInterval > 2_147_483_647) throw new Error("Invalid server limits");
+      progressInterval > 2_147_483_647) throw new EtcdServerError("INVALID_OPTIONS", "Invalid server limits");
     this.watchProgressNotifyIntervalMs = progressInterval ? Math.max(100, progressInterval) : 600_000;
     this.heartbeatMs = options.heartbeatMs ?? 100;
     this.electionMin = options.electionMinMs ?? 1000;
@@ -212,17 +278,22 @@ export class Raft {
     this.warningApplyDuration = options.warningApplyDurationMs ?? 100;
     const downgradeInterval = options.downgradeCheckTimeMs ?? 5000;
     if (!Number.isSafeInteger(downgradeInterval) || downgradeInterval < 0 || downgradeInterval > 2_147_483_647) {
-      throw new Error("Invalid downgrade check interval");
+      throw new EtcdServerError("INVALID_OPTIONS", "Invalid downgrade check interval");
     }
     this.timeout = options.requestTimeoutMs ?? 5000;
+    this.readIndexes = new SharedRun(() => this.confirmRead(this.hard.term), this.heartbeatMs);
+    this.localReads = new SharedRun(async () => {
+      const result = await this.execute({ kind: "apply", entry: { command: { kind: "barrier" } } });
+      await this.waitApplied(result.index);
+    }, this.heartbeatMs);
     this.log = options.log ?? (() => {});
     if (![this.heartbeatMs, this.electionMin, this.electionMax].every(Number.isSafeInteger) ||
       this.heartbeatMs < 1 || this.electionMin < this.heartbeatMs * 3 ||
-      this.electionMax <= this.electionMin || this.snapshotCount < 1 || this.snapshotCatchupEntries < 0 || this.timeout < 1) throw new Error("Invalid Raft timing");
+      this.electionMax <= this.electionMin || this.snapshotCount < 1 || this.snapshotCatchupEntries < 0 || this.timeout < 1) throw new EtcdServerError("INVALID_OPTIONS", "Invalid Raft timing");
     if ((options.backendBatchIntervalMs !== undefined && !Number.isSafeInteger(options.backendBatchIntervalMs)) ||
       (options.backendBatchLimit !== undefined && !Number.isSafeInteger(options.backendBatchLimit)) ||
       !Number.isSafeInteger(this.backendBatchInterval) || this.backendBatchInterval < 1 || this.backendBatchInterval > 2_147_483_647 ||
-      !Number.isSafeInteger(this.backendBatchLimit) || this.backendBatchLimit < 1) throw new Error("Invalid backend batch settings");
+      !Number.isSafeInteger(this.backendBatchLimit) || this.backendBatchLimit < 1) throw new EtcdServerError("INVALID_OPTIONS", "Invalid backend batch settings");
     const electionTicks = Math.floor(this.electionMin / this.heartbeatMs);
     const minLeaseTtl = BigInt(Math.ceil(Math.floor(3 * electionTicks / 2) * this.heartbeatMs / 1000));
     this.state = new EtcdState(maxTxnOps, this.bcryptCost, minLeaseTtl, options.txnModeWriteWithSharedBuffer, {
@@ -231,38 +302,40 @@ export class Raft {
     });
     const defragThreshold = options.bootstrapDefragThresholdMegabytes ?? 0;
     if (!Number.isSafeInteger(defragThreshold) || defragThreshold < 0 ||
-      !Number.isFinite(this.warningApplyDuration) || this.warningApplyDuration < 0) throw new Error("Invalid backend settings");
+      !Number.isFinite(this.warningApplyDuration) || this.warningApplyDuration < 0) throw new EtcdServerError("INVALID_OPTIONS", "Invalid backend settings");
     this.storage = new RaftStorage(options.directory, options.identity, maxSnapshots, maxWals, options.walDir,
       options.unsafeNoFsync, options.memoryMlock, options.freelistType);
     try {
-      const persisted = this.storage.load();
+      const persisted = this.storage.load(this.state), { applied } = persisted;
       const size = this.storage.size();
       if (defragThreshold) {
-        if (persisted.snapshot && size.total - size.used >= defragThreshold * 1024 * 1024) {
-          this.persist(() => this.storage.defragment(persisted.snapshot!));
+        if (applied && size.total - size.used >= defragThreshold * 1024 * 1024) {
+          this.persist(() => this.storage.defragmentSync());
           this.log("storage.bootstrap_defragmented", { before: size.total, after: this.storage.size().total });
         } else {
           this.log("storage.bootstrap_skipped", { "current-db-size-bytes": size.total,
             "current-db-size-in-use-bytes": size.used, "bootstrap-defrag-threshold-bytes": defragThreshold * 1024 * 1024 });
         }
       }
-      this.initialized = Boolean(persisted.hard.term || persisted.entries.length || persisted.snapshot);
+      this.initialized = Boolean(persisted.hard.term || persisted.entries.length || applied);
       this.hard = persisted.hard;
+      this.durableTerm = this.hard.term;
       this.entries = persisted.entries;
       this.snap = persisted.snapshot;
-      this.logBase = this.snap?.index ?? 0;
-      this.logBaseTerm = this.snap?.term ?? 0;
-      this.config = copyConfig(this.snap?.configuration ?? this.storage.identity().genesis);
-      this.joining = Boolean(options.joining && !this.snap);
-      if (!this.joining && !this.snap && !this.entries.length && this.hard.term === 0 && this.hard.commitIndex === 0) {
+      this.logBase = persisted.base.index;
+      this.logBaseTerm = persisted.base.term;
+      this.applied = applied?.index ?? 0;
+      for (let i = 0; i < this.entries.length && this.entries[i]!.index <= this.applied; i++) {
+        this.entries[i] = appliedEntry(this.entries[i]!);
+      }
+      this.config = copyConfig(applied?.configuration ?? this.storage.identity().genesis);
+      this.joining = Boolean(options.joining && !applied);
+      if (!this.joining && !applied && !this.entries.length && this.hard.term === 0 && this.hard.commitIndex === 0) {
         const members = [...this.config.members].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
         this.entries = members.map((member, i) => ({ index: i + 1, term: 1, value: { kind: "noop" }, wire: bootstrapWire(member) }));
         this.hard = { term: 1, votedFor: null, commitIndex: members.length };
         this.persist(() => this.storage.replace(1, this.entries, this.hard));
-      }
-      if (this.snap) {
-        this.state.restore(this.snap.state);
-        this.applied = this.snap.index;
+        this.durableTerm = 1;
       }
       if (this.hard.commitIndex < this.applied || this.hard.commitIndex > this.lastIndex) {
         throw new Error("Invalid persisted commit index");
@@ -271,7 +344,8 @@ export class Raft {
       if (this.initialized && options.forceNewCluster) this.forceStandalone();
       this.tokens.clear();
     } catch (error) {
-      this.storage.close();
+      this.state.mvcc.stopCompaction();
+      void this.storage.close();
       throw error;
     }
   }
@@ -315,7 +389,7 @@ export class Raft {
   get appliedIndex(): number { return this.applied; }
   get currentRole(): Role { return this.role; }
   get configuration(): Configuration { return copyConfig(this.config); }
-  get lastIndex(): number { return this.entries.at(-1)?.index ?? this.snap?.index ?? 0; }
+  get lastIndex(): number { return this.entries.at(-1)?.index ?? this.logBase; }
   get storageSecret(): Buffer { return this.storage.localSecret(); }
   debugStatus(): Record<string, unknown> {
     const hex = (id: string | null): string => id ? BigInt(id).toString(16) : "0";
@@ -334,17 +408,37 @@ export class Raft {
     return { walFsync: this.storage.fsyncDuration, backendCommit: this.storage.commitDuration };
   }
   quotaSize(): number { return this.storage.size().total; }
-  defragment(): void {
-    this.persist(() => this.storage.defragment(this.currentSnapshot()));
+  /** Rewrites the backend file without its free pages. Requests go on meanwhile. */
+  defragment(): Promise<void> {
+    return this.useBackend(async () => {
+      await this.saveBackend();
+      this.persist(await this.storage.defragment());
+    });
+  }
+  hashBackend(): Promise<number> {
+    return this.useBackend(async () => {
+      await this.saveBackend();
+      return this.storage.hash();
+    });
+  }
+  /** Opens the backend file with everything that is applied now. The caller has to close the view. */
+  openBackend(): Promise<OpenBackend> {
+    return this.useBackend(async () => {
+      if (!this.applied) throw new EtcdError(RpcCode.FailedPrecondition, "No committed state to snapshot");
+      const position = { ...this.position(), clusterVersion: this.state.versions.cluster };
+      await this.saveBackend();
+      return { ...position, view: this.storage.view() };
+    });
   }
   exportSnapshot(): Snapshot { return this.currentSnapshot(); }
+  /** Calls the listener after new entries were applied, once for all that were applied together. */
   onApplied(listener: () => void): () => void {
-    this.events.on("applied", listener);
-    return () => { this.events.off("applied", listener); };
+    this.appliedListeners.add(listener);
+    return () => { this.appliedListeners.delete(listener); };
   }
   onFatal(listener: (error: unknown) => void): () => void {
-    this.events.on("fatal", listener);
-    return () => { this.events.off("fatal", listener); };
+    this.fatalListeners.add(listener);
+    return () => { this.fatalListeners.delete(listener); };
   }
 
   private failMember(error: unknown, event: string): void {
@@ -361,25 +455,74 @@ export class Raft {
     if (this.peerProbeTimer) clearInterval(this.peerProbeTimer);
     if (this.backendTimer) clearTimeout(this.backendTimer);
     this.peerProbeController.abort();
-    const unavailable = new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable");
+    const reason = event.startsWith("storage.") ? storageFailure() : unavailable();
     for (const pending of [...this.pending.values(), ...this.pendingRequests.values()]) {
       clearTimeout(pending.timer);
       this.metrics.proposalsFailed++;
-      pending.reject(unavailable);
+      pending.reject(reason);
     }
     this.pending.clear();
     this.pendingRequests.clear();
+    this.rejectWaiters(reason);
     this.log(event, { error: error instanceof Error ? error.message : String(error) });
-    this.events.emit("fatal", error);
+    for (const listener of [...this.fatalListeners]) listener(error);
+  }
+
+  private rejectWaiters(reason: Error): void {
+    for (const waiter of this.appliedWaiters) { clearTimeout(waiter.timer); waiter.reject(reason); }
+    this.appliedWaiters.clear();
   }
 
   private persist<T>(operation: () => T): T {
-    if (this.fatal) throw new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable");
+    if (this.fatal) throw unavailable();
     try { return operation(); }
     catch (error) {
       this.failMember(error, "storage.write_failed");
-      throw new EtcdError(RpcCode.Unavailable, "etcdserver: storage failure, restart required");
+      throw storageFailure();
     }
+  }
+
+  // The WAL. Changes collect in memory, and one write saves all that arrived while the previous one ran.
+
+  /** Resolves when everything that was collected so far is on the disk. */
+  private synced(): Promise<void> {
+    if (this.storage.mustSync) return this.scheduleFlush();
+    return this.flushing ?? Promise.resolve();
+  }
+
+  private scheduleFlush(): Promise<void> {
+    if (!this.nextFlush) {
+      this.nextFlush = this.flush();
+      void this.nextFlush.catch(() => {});
+    }
+    return this.nextFlush;
+  }
+
+  private async flush(): Promise<void> {
+    if (this.flushing) await this.flushing; else await new Promise<void>((resolve) => setImmediate(resolve));
+    this.nextFlush = undefined;
+    this.available();
+    const term = this.hard.term;
+    try {
+      this.flushing = this.storage.flush();
+      try { await this.flushing; } finally { this.flushing = undefined; }
+      this.durableTerm = Math.max(this.durableTerm, term);
+      if (this.stopped || this.fatal) return;
+      if (this.isLeader) {
+        this.matched.set(this.id, this.storage.durableIndex);
+        this.advanceCommit();
+      }
+      this.applyCommitted();
+    } catch (error) {
+      if (!this.fatal) this.failMember(error, "storage.write_failed");
+      throw storageFailure();
+    }
+  }
+
+  private scheduleReplication(): void {
+    if (this.replicationScheduled) return;
+    this.replicationScheduled = true;
+    setImmediate(() => { this.replicationScheduled = false; this.replicateAll(); });
   }
 
   private entryAt(index: number): LogEntry | undefined {
@@ -414,9 +557,10 @@ export class Raft {
           return;
         }
       }
+      this.contactBusyMembers();
       this.replicateAll();
     }, this.heartbeatMs);
-    this.scheduleBackendCheckpoint();
+    this.scheduleCommit();
     this.expiryTimer = setInterval(() => {
       if (!this.isLeader || this.state.alarms().some((alarm) => alarm.alarm === "CORRUPT")) return;
       const now = BigInt(Date.now());
@@ -591,8 +735,9 @@ export class Raft {
   private advanceInitialElection(single: boolean): void {
     if (this.initialElectionAdvanced || !this.electionTimer || this.isLeader || this.leader || this.stopped) return;
     this.initialElectionAdvanced = true;
-    const advance = this.electionMin - (single ? 1 : 2) * this.heartbeatMs;
-    const remaining = Math.max(this.heartbeatMs, this.electionDeadline - Date.now() - advance);
+    const advance = this.electionMin - 2 * this.heartbeatMs;
+    // Without another voter there is nobody to wait for.
+    const remaining = single ? 0 : Math.max(this.heartbeatMs, this.electionDeadline - Date.now() - advance);
     clearTimeout(this.electionTimer);
     this.electionDeadline = Date.now() + remaining;
     this.electionTimer = setTimeout(() => this.runElection(), remaining);
@@ -659,8 +804,16 @@ export class Raft {
     this.hard.votedFor = this.id;
     this.persist(() => this.storage.hardState(this.hard));
     this.resetElection();
-    const term = this.hard.term, votes = new Set([this.id]);
+    const term = this.hard.term;
     this.log("raft.candidate", { term });
+    // The vote for itself has to survive a crash before it counts.
+    void this.synced().then(() => {
+      if (this.role === "candidate" && this.hard.term === term && this.isAvailable) this.requestVotes(term, transfer);
+    }).catch(() => {});
+  }
+
+  private requestVotes(term: number, transfer: boolean): void {
+    const votes = new Set([this.id]);
     if (this.quorum(votes)) { this.becomeLeader(); return; }
     const request: VoteRequest = {
       term, candidateId: this.id, lastIndex: this.lastIndex, lastTerm: this.termAt(this.lastIndex) ?? 0,
@@ -694,7 +847,7 @@ export class Raft {
     void this.checkVersion();
   }
 
-  receiveVote(request: VoteRequest): VoteResponse {
+  async receiveVote(request: VoteRequest): Promise<VoteResponse> {
     this.available();
     // Learners and joining members may need to vote before learning a promotion.
     if (!this.member(this.id) || !this.member(request.candidateId)) {
@@ -712,7 +865,9 @@ export class Raft {
       this.persist(() => this.storage.hardState(this.hard));
       this.resetElection();
     }
-    return { term: this.hard.term, granted };
+    const { term } = this.hard;
+    await this.synced();
+    return this.hard.term === term ? { term, granted } : { term: this.hard.term, granted: false };
   }
 
   receivePreVote(request: VoteRequest): VoteResponse {
@@ -725,7 +880,7 @@ export class Raft {
     return { term: granted ? request.term : this.hard.term, granted };
   }
 
-  receiveHeartbeat(term: number, leaderId: string, commit: number): number {
+  async receiveHeartbeat(term: number, leaderId: string, commit: number): Promise<number> {
     this.available();
     if (term < this.hard.term) return this.hard.term;
     this.lastContact = Date.now();
@@ -736,10 +891,12 @@ export class Raft {
       this.persist(() => this.storage.hardState(this.hard));
       this.applyCommitted();
     }
+    if (this.durableTerm < this.hard.term) await this.synced();
     return this.hard.term;
   }
 
-  receiveAppend(request: AppendRequest): AppendResponse {
+  /** The reply tells the leader that the entries are safe here, so it waits for the disk. */
+  async receiveAppend(request: AppendRequest): Promise<AppendResponse> {
     this.available();
     if (request.term < this.hard.term) return { term: this.hard.term, success: false, nextIndex: this.lastIndex + 1 };
     this.lastContact = Date.now();
@@ -777,39 +934,53 @@ export class Raft {
       const offset = from - this.logBase - 1;
       this.entries.splice(offset, this.entries.length - offset, ...suffix);
       this.hard.commitIndex = newCommit;
-      this.persist(() => this.storage.replace(from, suffix, this.hard));
+      this.persist(() => this.storage.append(from, suffix, this.hard));
     } else if (newCommit !== this.hard.commitIndex) {
       this.hard.commitIndex = newCommit;
       this.persist(() => this.storage.hardState(this.hard));
     }
     this.applyCommitted();
-    return { term: this.hard.term, success: true, nextIndex: request.previousIndex + request.entries.length + 1 };
+    const last = request.previousIndex + request.entries.length;
+    if (this.storage.durableIndex < last || this.durableTerm < this.hard.term) await this.synced();
+    if (this.hard.term !== request.term) return { term: this.hard.term, success: false, nextIndex: this.lastIndex + 1 };
+    return { term: this.hard.term, success: true, nextIndex: last + 1 };
   }
 
-  receiveSnapshot(request: SnapshotRequest): SnapshotResponse {
+  /** Whether a snapshot from the leader would bring this member forward. */
+  needsSnapshot(term: number, index: number): boolean { return this.isAvailable && term >= this.hard.term && index > this.hard.commitIndex; }
+  /** Where the transport puts the backend file of a snapshot before `receiveSnapshot()`. */
+  stagedPath(index: number): string { return this.storage.stagedPath(index); }
+  get syncFiles(): boolean { return !this.options.unsafeNoFsync; }
+
+  async receiveSnapshot(request: ReceivedSnapshot): Promise<SnapshotResponse> {
     this.available();
     if (request.term < this.hard.term) return { term: this.hard.term, index: 0 };
     this.lastContact = Date.now();
     this.stepDown(request.term, request.leaderId);
-    const snapshot = request.snapshot;
-    if (snapshot.index <= this.hard.commitIndex) return { term: this.hard.term, index: snapshot.index };
-    validateConfig(snapshot.configuration);
-    const keep = this.termAt(snapshot.index) === snapshot.term;
-    this.hard.commitIndex = snapshot.index;
-    this.persist(() => this.storage.saveSnapshot(snapshot, this.hard, keep));
-    this.entries = keep ? this.entries.filter((e) => e.index > snapshot.index) : [];
-    this.snap = snapshot;
-    this.logBase = snapshot.index;
-    this.logBaseTerm = snapshot.term;
-    this.config = copyConfig(snapshot.configuration);
-    this.state.restore(snapshot.state);
-    this.applied = snapshot.index;
-    this.checkpoint();
-    this.joining = false;
-    this.log("raft.snapshot_received", { index: snapshot.index, leaderId: request.leaderId });
-    this.resetElection();
-    this.events.emit("applied");
-    return { term: this.hard.term, index: snapshot.index };
+    const { snapshot } = request, { index, term } = snapshot;
+    if (index > this.hard.commitIndex) {
+      if (snapshot.state) this.storage.stage(index, exportEtcdSnapshot(snapshot as Snapshot, 0, this.options.freelistType));
+      const staged = this.storage.openStaged(index, request.membership);
+      const { configuration } = staged;
+      try { validateConfig(configuration); } catch (error) { staged.backend.close(); throw error; }
+      const keep = this.termAt(index) === term;
+      this.hard.commitIndex = index;
+      this.persist(() => this.storage.install(staged, { index, term, configuration }, this.hard, keep));
+      this.durableTerm = this.hard.term;
+      this.entries = keep ? this.entries.slice(index - this.logBase) : [];
+      this.snap = { index, term };
+      this.logBase = index;
+      this.logBaseTerm = term;
+      this.config = copyConfig(configuration);
+      staged.restore(this.state);
+      this.applied = index;
+      this.backendPending = 0;
+      this.joining = false;
+      this.log("raft.snapshot_received", { index, leaderId: request.leaderId });
+      this.resetElection();
+      this.notifyApplied();
+    } else if (this.durableTerm < this.hard.term) await this.synced();
+    return { term: this.hard.term, index };
   }
 
   receiveTimeoutNow(term: number, leaderId: string): void {
@@ -817,13 +988,12 @@ export class Raft {
     if (term === this.hard.term && this.leader === leaderId && this.canVote()) this.elect(true);
   }
 
-  private appendLocal(value: LogValue): Promise<ProposalResult> | undefined {
+  private appendLocal(value: LogValue, body?: Buffer): Promise<ProposalResult> | undefined {
     const internalIdentity = this.state.auth.enabled ? { name: "root", revision: this.state.auth.revision } : undefined;
     const entry: LogEntry = { index: this.lastIndex + 1, term: this.hard.term, value,
-      wire: encodeLogValue(value, this.config, internalIdentity) };
-    this.persist(() => this.storage.replace(entry.index, [entry], this.hard));
+      wire: encodeLogValue(value, this.config, internalIdentity, undefined, body) };
+    this.persist(() => this.storage.append(entry.index, [entry], this.hard));
     this.entries.push(entry);
-    this.matched.set(this.id, entry.index);
     let result: Promise<ProposalResult> | undefined;
     if (value.kind !== "noop") {
       result = new Promise((resolve, reject) => {
@@ -836,14 +1006,8 @@ export class Raft {
         this.pending.set(entry.index, { resolve, reject, timer });
       });
     }
-    try {
-      this.advanceCommit();
-      this.replicateAll();
-    } catch (error) {
-      // A synchronous storage failure can reject the pending proposal before it is returned.
-      if (result) void result.catch(() => {});
-      throw error;
-    }
+    void this.scheduleFlush();
+    this.scheduleReplication();
     return result;
   }
 
@@ -852,13 +1016,20 @@ export class Raft {
     if (!this.isLeader || this.retiring) throw new NotLeaderError(this.leader);
     if (!proposals.length) return;
     const first = this.lastIndex + 1;
-    const entries = proposals.map((entry, i) => decodeLogEntry({ ...entry, index: first + i, term: this.hard.term }));
+    let { reconfiguring } = this;
+    const entries = proposals.map((proposal, i): LogEntry => {
+      const index = first + i, { term } = this.hard, entry = decodeLogEntry({ ...proposal, index, term });
+      if (!isReconfiguration(entry)) return entry;
+      if (!reconfiguring) { reconfiguring = true; return entry; }
+      // Like etcd, an empty entry takes the place of a second change. The member that asked for it gets a timeout.
+      this.log("raft.reconfiguration_ignored", { index });
+      return { index, term, value: { kind: "noop" }, wire: { type: 0, data: Buffer.alloc(0) } };
+    });
     this.log("raft.proposal_received", { count: entries.length, index: first, kinds: entries.map((entry) => entry.value.kind) });
-    this.persist(() => this.storage.replace(first, entries, this.hard));
+    this.persist(() => this.storage.append(first, entries, this.hard));
     for (const entry of entries) this.entries.push(entry);
-    this.matched.set(this.id, this.lastIndex);
-    this.advanceCommit();
-    this.replicateAll();
+    void this.scheduleFlush();
+    this.scheduleReplication();
   }
 
   waitForRequest(id: string): Promise<ProposalResult> {
@@ -883,30 +1054,30 @@ export class Raft {
     pending.reject(error);
   }
 
-  private propose(value: LogValue): Promise<ProposalResult> {
+  private propose(value: LogValue, body?: Buffer): Promise<ProposalResult> {
     this.available();
     if (!this.isLeader || this.retiring) return Promise.reject(new NotLeaderError(this.leader));
-    return this.appendLocal(value)!;
+    return this.appendLocal(value, body)!;
   }
 
   private advanceCommit(): void {
     if (!this.isLeader) return;
-    const ids = new Set<string>();
-    for (let index = this.lastIndex; index > this.hard.commitIndex; index--) {
-      if (this.termAt(index) !== this.hard.term) continue;
-      ids.clear();
-      for (const [id, matched] of this.matched) if (matched >= index) ids.add(id);
-      if (!this.quorum(ids)) continue;
-      this.hard.commitIndex = index;
-      this.persist(() => this.storage.hardState(this.hard));
-      this.applyCommitted();
-      this.replicateAll();
-      break;
-    }
+    const matched = this.voters().map((member) => this.matched.get(member.id) ?? 0).sort((a, b) => b - a);
+    const index = matched[Math.floor(matched.length / 2)] ?? 0;
+    // Entries of earlier terms only commit together with one of this term.
+    if (index <= this.hard.commitIndex || this.termAt(index) !== this.hard.term) return;
+    this.hard.commitIndex = index;
+    this.persist(() => this.storage.hardState(this.hard));
+    this.applyCommitted();
+    this.replicateAll();
   }
 
   private applyCommitted(): void {
-    while (this.applied < this.hard.commitIndex) {
+    // Another majority can commit an entry before this member has it on its disk.
+    const end = Math.min(this.hard.commitIndex, this.storage.durableIndex), replies: Array<{ run: () => void; reject: (error: Error) => void }> = [];
+    if (this.applied >= end) return;
+    let reconfigured = false;
+    while (this.applied < end) {
       const entry = this.entryAt(this.applied + 1);
       if (!entry) throw new Error("Missing committed Raft entry");
       const previousRevision = this.state.mvcc.revision;
@@ -918,7 +1089,9 @@ export class Raft {
         if (entry.value.kind === "command") {
           value = this.state.apply(entry.value.entry);
           const command = entry.value.entry.command;
-          if (!error && command.kind === "leaseGrant") this.scheduleLeaseCheckpoint(command.id);
+          if (command.kind === "leaseGrant") this.scheduleLeaseCheckpoint(command.id);
+          // The compaction removes entries from the file after it has finished in memory.
+          if (command.kind === "compact") void this.state.mvcc.waitCompaction().then(() => this.scheduleCommit(), () => {});
           if (command.kind === "leaseRevoke" || command.kind === "leaseExpire") {
             this.leaseCheckpoints.delete(command.id);
             this.expiring.delete(command.id);
@@ -958,6 +1131,7 @@ export class Raft {
           validateConfig(config);
           this.installConfiguration(config);
           value = this.configuration;
+          reconfigured = true;
         }
       } catch (e) {
         if (e instanceof EtcdError) error = e;
@@ -974,6 +1148,7 @@ export class Raft {
         });
       }
       this.applied = entry.index;
+      this.entries[entry.index - this.logBase - 1] = appliedEntry(entry);
       this.backendPending += this.state.mvcc.revision !== previousRevision ? Math.max(1, this.state.mvcc.lastCommitSize) : 1;
       if (!error && olderVersion(this.state.versions.cluster, previousVersion)) {
         // Older servers must start after the downgrade entry has been applied.
@@ -992,23 +1167,43 @@ export class Raft {
       if (pending) {
         clearTimeout(pending.timer);
         this.pending.delete(entry.index);
-        if (error) pending.reject(error);
-        else resolve(pending);
+        replies.push({ run: () => { if (error) pending.reject(error); else resolve(pending); }, reject: pending.reject });
       }
       if (entry.requestId) {
         const request = this.pendingRequests.get(entry.requestId);
         if (request) {
           clearTimeout(request.timer);
           this.pendingRequests.delete(entry.requestId);
-          if (error) request.reject(error);
-          else resolve(request);
+          replies.push({ run: () => { if (error) request.reject(error); else resolve(request); }, reject: request.reject });
         }
       }
-      this.events.emit("applied");
     }
     if (this.applied - (this.snap?.index ?? 0) > this.snapshotCount) this.takeSnapshot();
-    if (!this.storage.checkpointed || this.backendPending >= this.backendBatchLimit) this.checkpoint();
-    else this.scheduleBackendCheckpoint();
+    const full = this.backendPending >= this.backendBatchLimit;
+    const reply = () => { for (const { run } of replies) run(); };
+    if (!this.running) {
+      if (full || !this.storage.checkpointed) this.saveBackendSync();
+      reply();
+    } else if (full) {
+      // A batch that reaches the limit is in the backend file before its requests are answered.
+      this.commitBackend().then(reply, (error: Error) => { for (const { reject } of replies) reject(error); });
+    } else {
+      this.scheduleCommit();
+      reply();
+    }
+    this.notifyApplied();
+    // With fewer voters, what the others have confirmed so far may be enough for the next entries.
+    if (reconfigured) this.advanceCommit();
+  }
+
+  private notifyApplied(): void {
+    for (const waiter of this.appliedWaiters) {
+      if (waiter.index > this.applied) continue;
+      clearTimeout(waiter.timer);
+      this.appliedWaiters.delete(waiter);
+      waiter.resolve();
+    }
+    for (const listener of [...this.appliedListeners]) listener();
   }
 
   private async retireLeader(): Promise<void> {
@@ -1026,7 +1221,7 @@ export class Raft {
             .then((responseTerm) => {
               if (responseTerm > this.hard.term) this.stepDown(responseTerm);
               else if (responseTerm === term) acknowledged.add(member.id);
-            }, () => {}).finally(() => inFlight.delete(member.id));
+            }).catch(() => {}).finally(() => inFlight.delete(member.id));
         }
         if (this.quorum(acknowledged)) return;
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
@@ -1042,43 +1237,107 @@ export class Raft {
     return { index: this.applied, term: this.termAt(this.applied)!, configuration: this.configuration, state: this.state.snapshot() };
   }
 
-  private checkpoint(): void {
-    if (this.backendTimer) clearTimeout(this.backendTimer);
-    this.backendTimer = undefined;
-    if (this.applied > this.storage.checkpointed) this.persist(() => this.storage.checkpoint(this.currentSnapshot()));
-    this.backendPending = 0;
+  // The backend file. It may be behind the log, and a restart applies the missing entries again.
+
+  private get running(): boolean { return this.heartbeatTimer !== undefined && !this.stopped; }
+
+  private position(): SnapshotPosition {
+    return { index: this.applied, term: this.termAt(this.applied)!, configuration: this.configuration, clusterVersion: this.state.versions.cluster };
   }
 
-  private scheduleBackendCheckpoint(): void {
-    if (!this.heartbeatTimer || this.stopped || this.backendTimer || this.applied <= this.storage.checkpointed) return;
+  private useBackend<T>(operation: () => Promise<T>): Promise<T> {
+    this.backendOperations++;
+    const result = this.backendQueue.then(() => { this.available(); return operation(); });
+    this.backendQueue = result.then(() => {}, () => {}).then(() => { this.backendOperations--; });
+    return result;
+  }
+
+  private async saveBackend(): Promise<void> {
+    if (this.backendTimer) clearTimeout(this.backendTimer);
+    this.backendTimer = undefined;
+    this.backendPending = 0;
+    if (!this.applied || !this.storage.stale(this.state, this.applied)) return;
+    try { await this.storage.checkpoint(this.state, this.position()); }
+    catch (error) {
+      if (!this.fatal) this.failMember(error, "storage.checkpoint_failed");
+      throw storageFailure();
+    }
+  }
+
+  private saveBackendSync(): void {
+    this.backendPending = 0;
+    if (this.applied && this.storage.stale(this.state, this.applied)) {
+      this.persist(() => this.storage.checkpointSync(this.state, this.position()));
+    }
+  }
+
+  /** Saves everything that is applied now. Calls share a write that has not started. */
+  private commitBackend(): Promise<void> {
+    if (!this.nextCommit) {
+      this.nextCommit = this.useBackend(() => { this.nextCommit = undefined; return this.saveBackend(); });
+      void this.nextCommit.catch(() => { this.nextCommit = undefined; });
+    }
+    return this.nextCommit;
+  }
+
+  private scheduleCommit(): void {
+    if (!this.running || this.fatal || this.backendTimer || !this.applied || !this.storage.stale(this.state, this.applied)) return;
     this.backendTimer = setTimeout(() => {
-      try { this.checkpoint(); }
-      catch (error) { if (!this.fatal) this.failMember(error, "storage.checkpoint_failed"); }
+      this.backendTimer = undefined;
+      void this.commitBackend().catch(() => {});
     }, this.backendBatchInterval);
     this.backendTimer.unref();
   }
 
-  flushBackend(): void { this.checkpoint(); }
+  flushBackend(): Promise<void> { return this.commitBackend(); }
 
-  private takeSnapshot(): Snapshot {
-    if (this.snap?.index === this.applied) return this.snap;
-    if (!this.applied) throw new EtcdError(RpcCode.FailedPrecondition, "No committed state to snapshot");
-    const snapshot = this.currentSnapshot();
-    this.persist(() => this.storage.saveSnapshot(snapshot, this.hard, true));
-    this.checkpoint();
-    const compactTo = Math.max(this.logBase, snapshot.index - this.snapshotCatchupEntries);
+  /** Notes in the WAL that the backend has all entries up to now, and drops old entries from memory. */
+  private takeSnapshot(): void {
+    if (!this.applied || this.snap?.index === this.applied) return;
+    const position = this.position(), { index, term } = position;
+    const compactTo = Math.max(this.logBase, index - this.snapshotCatchupEntries);
     this.logBaseTerm = this.termAt(compactTo)!;
+    this.entries = this.entries.slice(compactTo - this.logBase);
     this.logBase = compactTo;
-    this.entries = this.entries.filter((e) => e.index > compactTo);
-    this.snap = snapshot;
-    this.log("raft.snapshot_saved", { "snapshot-index": snapshot.index });
-    return snapshot;
+    this.snap = { index, term };
+    const saved = () => this.log("raft.snapshot_saved", { "snapshot-index": index });
+    if (!this.running) {
+      this.saveBackendSync();
+      this.persist(() => this.storage.saveSnapshotSync(position));
+      saved();
+      return;
+    }
+    const task: Promise<void> = this.snapshotTask = (this.snapshotTask ?? Promise.resolve()).then(async () => {
+      await this.commitBackend();
+      await this.storage.saveSnapshot(position);
+      await this.synced();
+      saved();
+    }).catch((error: unknown) => {
+      if (!this.stopped && !this.fatal) this.failMember(error, "storage.snapshot_failed");
+    }).finally(() => { if (this.snapshotTask === task) this.snapshotTask = undefined; });
   }
 
   private replicateAll(): void {
     if (!this.isLeader || this.stopped || this.fatal) return;
     for (const member of this.config.members) {
       if (member.id !== this.id && !this.replicating.has(member.id)) void this.replicate(member);
+    }
+  }
+
+  /**
+   * A snapshot or a write to a slow disk can take longer than an election. Heartbeats go on meanwhile, because the leader
+   * would otherwise count the member as lost, step down, and start the same work again.
+   */
+  private contactBusyMembers(): void {
+    const { term } = this.hard, now = Date.now();
+    for (const member of this.config.members) {
+      if (!this.replicating.has(member.id) || this.contacting.has(member.id) || now - (this.lastAck.get(member.id) ?? 0) < this.heartbeatMs) continue;
+      this.contacting.add(member.id);
+      const commitIndex = Math.min(this.hard.commitIndex, this.matched.get(member.id) ?? 0);
+      void this.options.transport.heartbeat(member, { term, leaderId: this.id, commitIndex }).then((answered) => {
+        if (answered > this.hard.term) this.stepDown(answered);
+        else if (answered === term && this.isLeader && this.hard.term === term) this.recordAck(member);
+      }).catch(() => {}).finally(() => { this.contacting.delete(member.id); });
     }
   }
 
@@ -1090,19 +1349,23 @@ export class Raft {
         let next = this.next.get(member.id) ?? this.lastIndex + 1;
         this.next.set(member.id, next);
         if (next <= this.logBase) {
-          const snapshot = this.snap!;
-          const response = await this.options.transport.snapshot(member, { term, leaderId: this.id, snapshot });
+          const response = await this.options.transport.snapshot(member, { term, leaderId: this.id,
+            open: () => this.openBackend(), full: () => this.currentSnapshot() }).catch((error: unknown) => {
+            // Only the answer may be missing. The next append asks what the member has, and leads back here if it needs a snapshot.
+            if (this.isLeader && this.hard.term === term) this.next.set(member.id, this.lastIndex + 1);
+            throw error;
+          });
           if (response.term > this.hard.term) { this.stepDown(response.term); return; }
-          if (!this.isLeader || this.hard.term !== term || response.index < snapshot.index) return;
-          this.log("raft.snapshot_sent", { index: snapshot.index, memberId: member.id,
-            "snapshot-index": snapshot.index, "remote-peer-id": BigInt(member.id).toString(16) });
+          if (!this.isLeader || this.hard.term !== term || !response.index) return;
+          this.log("raft.snapshot_sent", { index: response.index, memberId: member.id,
+            "snapshot-index": response.index, "remote-peer-id": BigInt(member.id).toString(16) });
           this.recordAck(member);
           // The next append confirms the log position before it counts toward quorum.
-          this.next.set(member.id, snapshot.index + 1);
+          this.next.set(member.id, response.index + 1);
           continue;
         }
         const previousIndex = next - 1;
-        const entries = this.entries.filter((e) => e.index >= next).slice(0, 64);
+        const entries = this.entriesFrom(next);
         const commitIndex = this.hard.commitIndex;
         const response = await this.options.transport.append(member, {
           term, leaderId: this.id, previousIndex, previousTerm: this.termAt(previousIndex) ?? 0,
@@ -1111,8 +1374,8 @@ export class Raft {
         if (response.term > this.hard.term) { this.stepDown(response.term); return; }
         if (!this.isLeader || this.hard.term !== term) return;
         if (response.needSnapshot) {
-          const snapshot = this.takeSnapshot();
-          this.next.set(member.id, snapshot.index);
+          // A new member accepts the log only from its start, and otherwise needs a snapshot.
+          this.next.set(member.id, Math.max(1, this.logBase));
           continue;
         }
         if (!response.success) {
@@ -1134,6 +1397,13 @@ export class Raft {
       this.log("raft.peer_unavailable", { memberId: member.id, term,
         error: error instanceof Error ? error.message : String(error) });
     } finally { this.replicating.delete(member.id); }
+  }
+
+  private entriesFrom(index: number): LogEntry[] {
+    const start = index - this.logBase - 1;
+    let end = start, bytes = 0;
+    while (end < this.entries.length && end - start < MAX_APPEND_ENTRIES && bytes < MAX_APPEND_BYTES) bytes += this.entries[end++]!.wire?.data.length ?? 0;
+    return this.entries.slice(start, end);
   }
 
   private recordAck(member: Member): void {
@@ -1199,8 +1469,17 @@ export class Raft {
     }
   }
 
+  /**
+   * Whether the log has a change of the members that is not applied here. Another one has to wait for it, because it would
+   * be committed by the voters from before the first change.
+   */
+  private get reconfiguring(): boolean {
+    for (let i = this.entries.length - 1; i >= 0 && this.entries[i]!.index > this.applied; i--) if (isReconfiguration(this.entries[i]!)) return true;
+    return false;
+  }
+
   private membership(operation: Extract<Operation, { kind: "membership" }>): LogValue {
-    if (this.entries.some((e) => e.index > this.hard.commitIndex && (e.value.kind === "configuration" || e.value.kind === "confChange"))) {
+    if (this.reconfiguring) {
       throw new EtcdError(RpcCode.FailedPrecondition, "etcdserver: reconfiguration in progress");
     }
     this.state.auth.requireAdmin(operation.identity);
@@ -1219,7 +1498,7 @@ export class Raft {
     return value;
   }
 
-  async accept(operation: Operation): Promise<ProposalResult> {
+  async accept(operation: Operation, body?: Buffer): Promise<ProposalResult> {
     this.available();
     if (!this.isLeader || this.retiring) throw new NotLeaderError(this.leader);
     this.checkRequestLimit(operation);
@@ -1238,7 +1517,7 @@ export class Raft {
         const ttl = String(this.state.apply(operation.entry));
         return { index: this.applied, value: await this.finishLeaseRenewal(id, BigInt(now), ttl) };
       }
-      return this.propose({ kind: "command", entry: operation.entry });
+      return this.propose({ kind: "command", entry: operation.entry }, body);
     }
     if (operation.kind === "membership") return this.propose(this.membership(operation));
     if (operation.kind === "authenticate") return this.propose({ kind: "authenticate", name: operation.name, prefix: operation.prefix, id: "0" });
@@ -1300,9 +1579,11 @@ export class Raft {
   async execute(operation: Operation): Promise<ProposalResult> {
     this.available();
     this.checkRequestLimit(operation);
+    let body: Buffer | undefined;
     if (operation.kind === "apply" && operation.entry.command.kind !== "barrier" && operation.entry.command.kind !== "leaseRenew") {
       const id = ((BigInt(this.id) & 0xffffn) << 48n) | ((BigInt(Date.now()) & 0xffffffffffn) << 8n) | 1n;
-      if (encodeInternalRequest(operation.entry, id.toString()).length > this.maxRequestBytes) {
+      body = encodeRequestBody(operation.entry);
+      if (encodeRequestHeader(operation.entry, id.toString()).length + body.length > this.maxRequestBytes) {
         throw new EtcdError(RpcCode.InvalidArgument, "etcdserver: request is too large");
       }
     }
@@ -1310,7 +1591,7 @@ export class Raft {
     while (!this.leader && Date.now() < deadline && !this.stopped) {
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
     }
-    if (this.isLeader) return this.accept(operation);
+    if (this.isLeader) return this.accept(operation, body);
     if (operation.kind === "membership" && this.options.transport.probe) {
       this.state.auth.requireAdmin(operation.identity);
       await this.linearizeLocal();
@@ -1324,14 +1605,12 @@ export class Raft {
     return result;
   }
 
-  async linearizeLocal(): Promise<void> {
-    const result = await this.execute({ kind: "apply", entry: { command: { kind: "barrier" } } });
-    await this.waitApplied(result.index);
-  }
+  /** Waits until this member has everything that was committed before the call. Concurrent calls share the work. */
+  linearizeLocal(): Promise<void> { return this.localReads.call(); }
 
   async readIndex(): Promise<number> {
     if (!this.isLeader) throw new NotLeaderError(this.leader);
-    return this.confirmRead(this.hard.term);
+    return this.readIndexes.call();
   }
 
   private async confirmRead(term: number): Promise<number> {
@@ -1367,19 +1646,14 @@ export class Raft {
 
   async waitApplied(index: number): Promise<void> {
     if (this.applied >= index) return;
+    this.available();
     await new Promise<void>((resolve, reject) => {
-      const check = () => {
-        if (this.applied < index) return;
-        clearTimeout(timer);
-        this.events.off("applied", check);
-        resolve();
-      };
       const timer = setTimeout(() => {
-        this.events.off("applied", check);
+        this.appliedWaiters.delete(waiter);
         reject(new EtcdError(RpcCode.DeadlineExceeded, "etcdserver: request timed out"));
       }, this.timeout);
-      this.events.on("applied", check);
-      check();
+      const waiter: AppliedWaiter = { index, resolve, reject, timer };
+      this.appliedWaiters.add(waiter);
     });
   }
 
@@ -1430,11 +1704,21 @@ export class Raft {
   }
 
   private available(): void {
-    if (this.stopped || this.fatal) throw new EtcdError(RpcCode.Unavailable, "etcdserver: member is unavailable");
+    if (this.stopped || this.fatal) throw unavailable();
   }
 
-  close(): void {
-    if (this.stopped) return;
+  /** Saves the state and closes the files. That is done at once, unless a write is still running. */
+  close(): Promise<void> {
+    if (!this.closed) {
+      this.stop();
+      const finish = () => { try { if (!this.fatal) this.saveBackendSync(); } finally { this.closed = this.storage.close(); } return this.closed; };
+      if (!this.backendOperations && !this.snapshotTask) return finish();
+      this.closed = Promise.resolve(this.snapshotTask).then(() => this.backendQueue).then(finish);
+    }
+    return this.closed;
+  }
+
+  private stop(): void {
     this.stopped = true;
     this.role = "follower";
     this.leader = null;
@@ -1458,6 +1742,6 @@ export class Raft {
       pending.reject(new EtcdError(RpcCode.Unavailable, "etcdserver: member stopped"));
     }
     this.pendingRequests.clear();
-    try { if (!this.fatal) this.checkpoint(); } finally { this.storage.close(); }
+    this.rejectWaiters(new EtcdError(RpcCode.Unavailable, "etcdserver: member stopped"));
   }
 }

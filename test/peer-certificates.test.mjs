@@ -11,7 +11,7 @@ import { Readable } from "node:stream";
 import { verifySelfIssuedCertificate } from "../dist/core/certificates.js";
 import { checkPeerIdentity } from "../dist/core/revocation.js";
 import { PeerHttpsAgent } from "../dist/raft/peer-tls.js";
-import { readPeerFrames } from "../dist/raft/peer-io.js";
+import { readPeerFrames, writePeer } from "../dist/raft/peer-io.js";
 import { createEtcdServer } from "../dist/server/index.js";
 import { ports, url } from "./support.mjs";
 
@@ -93,4 +93,38 @@ test("peer TLS verifies self-issued names against their actual issuer", { skip: 
     await assert.rejects(request(serverOnly));
     await assert.rejects(request(cert, "other.example"));
   } finally { agent?.destroy(); await server?.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("pending Raft writes share one close listener and detach after completion", async () => {
+  const stream = new Readable({ read() {} });
+  const callbacks = [];
+  stream.write = (_, done) => { callbacks.push(done); return false; };
+  const send = () => writePeer(stream, Buffer.from("test"), 5000);
+  const writes = Array.from({ length: 32 }, send);
+  assert.equal(stream.listenerCount("close"), 1);
+  callbacks.shift()();
+  await writes.shift();
+  assert.equal(stream.listenerCount("close"), 1);
+  stream.destroy();
+  const results = await Promise.allSettled(writes);
+  assert.ok(results.every((result) => result.status === "rejected" && /stream closed/.test(result.reason.message)));
+  for (const done of callbacks) done();
+  assert.equal(stream.listenerCount("close"), 0);
+  await assert.rejects(send(), /stream closed/);
+});
+
+test("Raft write cleanup covers synchronous completion, throws and timeout", async () => {
+  const stream = new Readable({ read() {} });
+  const send = () => writePeer(stream, Buffer.alloc(1), 5);
+  stream.write = (_, done) => { done(); return true; };
+  await send();
+  assert.equal(stream.listenerCount("close"), 0);
+  stream.write = () => { throw new Error("write failed"); };
+  await assert.rejects(send(), /write failed/);
+  assert.equal(stream.listenerCount("close"), 0);
+  stream.write = () => false;
+  const keepAlive = setTimeout(() => {}, 1000);
+  try { await assert.rejects(send(), /timed out/); } finally { clearTimeout(keepAlive); }
+  assert.equal(stream.listenerCount("close"), 0);
+  assert.ok(stream.destroyed);
 });

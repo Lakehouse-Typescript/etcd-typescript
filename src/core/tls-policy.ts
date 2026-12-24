@@ -1,8 +1,13 @@
+import { EtcdServerError } from "./errors.js";
 import { getCiphers } from "node:tls";
 
+/** TLS versions and ciphers of a listener. */
 export interface TlsPolicy {
+  /** The oldest accepted version. Default: `TLSv1.2`. */
   minVersion?: "TLSv1.2" | "TLSv1.3";
+  /** The newest accepted version. Default: `TLSv1.3`. */
   maxVersion?: "TLSv1.2" | "TLSv1.3";
+  /** The ciphers in the format of OpenSSL. */
   ciphers?: string;
 }
 
@@ -41,15 +46,15 @@ export function tlsPolicy(min?: string, max?: string, suites: readonly string[] 
     if (!value) return undefined;
     if (value === "TLS1.2") return "TLSv1.2";
     if (value === "TLS1.3") return "TLSv1.3";
-    throw new Error("Invalid TLS version: " + value);
+    throw new EtcdServerError("INVALID_OPTIONS", "Invalid TLS version: " + value);
   };
   const minVersion = version(min), maxVersion = version(max);
-  if (minVersion && maxVersion && minVersion > maxVersion) throw new Error("TLS minimum exceeds maximum");
-  if (minVersion === "TLSv1.3" && suites.length) throw new Error("Cipher suites cannot be configured for TLS 1.3 only");
+  if (minVersion && maxVersion && minVersion > maxVersion) throw new EtcdServerError("INVALID_OPTIONS", "TLS minimum exceeds maximum");
+  if (minVersion === "TLSv1.3" && suites.length) throw new EtcdServerError("INVALID_OPTIONS", "Cipher suites cannot be configured for TLS 1.3 only");
   const available = new Set(getCiphers());
   const names = suites.map((suite) => {
     const name = cipherNames[suite];
-    if (!name || !available.has(name.toLowerCase())) throw new Error("Unsupported TLS cipher suite: " + suite);
+    if (!name || !available.has(name.toLowerCase())) throw new EtcdServerError("INVALID_OPTIONS", "Unsupported TLS cipher suite: " + suite);
     return name;
   });
   return { ...(minVersion ? { minVersion } : {}), ...(maxVersion ? { maxVersion } : {}),

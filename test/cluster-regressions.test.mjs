@@ -27,7 +27,7 @@ for (const peerProtocol of ["etcd", "native"]) {
       await Promise.all(servers.map((server) => retry(() => server.waitForReady())));
       await clients[0].transaction().then(op.put("/txn/a", "a"), op.put("/txn/b", "b")).commit();
       await assert.rejects(clients[1].transaction().then(op.put("/rejected/a", "a"), op.put("/rejected/b", "b")).commit(),
-        (error) => error.code === 3);
+        (error) => error.status === 3);
       await retry(async () => {
         for (const server of servers) {
           assert.equal(server.raft.state.mvcc.keyCount, 2);

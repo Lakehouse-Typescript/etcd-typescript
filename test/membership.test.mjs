@@ -49,7 +49,7 @@ async function scenario(goFirst, action, delayedVoter = false) {
       assert.match(await (await fetch(endpoints[1] + "/metrics")).text(), /etcd_server_is_learner 1\n/);
       for (const request of [() => clients[1].put("/forbidden", "value"), () => clients[1].get("/before"),
         () => clients[1].cluster.list(), () => clients[1].rpc("KV", "Txn", {})]) {
-        await assert.rejects(request(), { code: 9, message: "etcdserver: rpc not supported for learner" });
+        await assert.rejects(request(), { status: 9, message: "etcdserver: rpc not supported for learner" });
       }
       await retry(async () => {
         const result = await clients[0].cluster.promote(member.ID);

@@ -1,38 +1,22 @@
-import { int64 } from "./bytes.js";
-import type { MvccStore } from "./mvcc.js";
-import { encodeMessage } from "../protocol/schema.js";
-
-export function crc32c(data: Buffer, seed = 0): number {
-  let crc = seed ^ 0xffffffff;
-  for (const byte of data) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0x82f63b78 : 0);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+const TABLES = new Int32Array(8 * 256);
+for (let i = 0; i < 256; i++) {
+  let crc = i;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0x82f63b78 : 0);
+  TABLES[i] = crc;
+}
+for (let i = 256; i < TABLES.length; i++) {
+  const previous = TABLES[i - 256]!;
+  TABLES[i] = (previous >>> 8) ^ TABLES[previous & 255]!;
 }
 
-export function hashKv(store: MvccStore, requested: bigint, exactRevision = false): { hash: number; compact_revision: string; hash_revision: string } {
-  const revision = requested === 0n && !exactRevision ? store.revision : requested;
-  let hash = crc32c(Buffer.from("key"));
-  const history = exactRevision && requested === 0n ? [] : store.history(requested);
-  const latest = new Map<string, (typeof history)[number]>();
-  if (store.compactRevision > 0n) {
-    for (const version of history) latest.set(Buffer.from(version.kv.key).toString("base64"), version);
+/** CRC-32C, eight bytes per step. Pass an earlier result as `seed` to continue it. */
+export function crc32c(data: Uint8Array, seed = 0, length = data.length): number {
+  let crc = ~seed, i = 0;
+  for (const end = length - 7; i < end; i += 8) {
+    const low = crc ^ (data[i]! | data[i + 1]! << 8 | data[i + 2]! << 16 | data[i + 3]! << 24);
+    crc = TABLES[1792 + (low & 255)]! ^ TABLES[1536 + (low >>> 8 & 255)]! ^ TABLES[1280 + (low >>> 16 & 255)]! ^ TABLES[1024 + (low >>> 24)]! ^
+      TABLES[768 + data[i + 4]!]! ^ TABLES[512 + data[i + 5]!]! ^ TABLES[256 + data[i + 6]!]! ^ TABLES[data[i + 7]!]!;
   }
-  for (const version of history) {
-    const { kv, deleted, sub } = version;
-    const main = int64(kv.mod_revision);
-    if (main <= store.compactRevision && (deleted || latest.get(Buffer.from(kv.key).toString("base64")) !== version)) continue;
-    if (deleted && main === store.compactRevision) continue;
-    const key = Buffer.alloc(deleted ? 18 : 17);
-    key.writeBigUInt64BE(main, 0);
-    key[8] = 0x5f;
-    key.writeBigUInt64BE(BigInt(sub), 9);
-    if (deleted) key[17] = 0x74;
-    hash = crc32c(key, hash);
-    hash = crc32c(encodeMessage("mvccpb.KeyValue", deleted ? { key: kv.key } : { ...kv }), hash);
-  }
-  return {
-    hash, compact_revision: store.compactRevision.toString(), hash_revision: revision.toString(),
-  };
+  for (; i < length; i++) crc = (crc >>> 8) ^ TABLES[(crc ^ data[i]!) & 255]!;
+  return ~crc >>> 0;
 }

@@ -10,6 +10,8 @@ npm install etcd-typescript
 
 The client works on its own. The server also uses a native file lock, built during installation when Python and a C compiler are available. Run `npm rebuild etcd-typescript` after installing those tools to retry. In a source checkout, use `npm run build:native` to require a successful build.
 
+Both `import` and `require` work.
+
 ## Build
 
 Requires Node.js 22.15 or later, Python, and a C compiler for the native file lock.
@@ -23,10 +25,10 @@ npm test
 ## Run a member
 
 ~~~sh
-node bin/etcd-ts.js --data-dir ./data/default
+npx etcd-ts --data-dir ./data/default
 ~~~
 
-The client endpoint is `http://127.0.0.1:2379` and the peer endpoint is `http://127.0.0.1:2380`. Run `node bin/etcd-ts.js --help` for options.
+The client endpoint is `http://127.0.0.1:2379` and the peer endpoint is `http://127.0.0.1:2380`. Run `npx etcd-ts --help` for options.
 
 ## Use the client
 
@@ -36,7 +38,7 @@ import { EtcdClient, compare, op } from "etcd-typescript";
 const client = new EtcdClient({ endpoints: ["http://127.0.0.1:2379"] });
 try {
   await client.put("/app/message", "hello");
-  console.log((await client.get("/app/message"))?.toString());
+  console.log(await client.get("/app/message", { as: "text" }));
   const result = await client.transaction()
     .if(compare("/app/version", "CREATE", "EQUAL", "0"))
     .then(op.put("/app/version", "1"))
@@ -50,13 +52,26 @@ try {
 ## Embed the server
 
 ~~~ts
+import { EtcdClient } from "etcd-typescript";
 import { createEtcdServer } from "etcd-typescript/server";
 
-const server = createEtcdServer({ dataDir: "./data/default" });
+const server = createEtcdServer({
+  dataDir: "./data/default",
+  listenClientUrls: ["http://127.0.0.1:0"],
+  listenPeerUrls: ["http://127.0.0.1:0"],
+});
 await server.start();
 await server.waitForReady();
-// Call await server.close() during shutdown.
+const client = new EtcdClient({ endpoints: server.clientUrls });
+try {
+  await client.put("/app/message", "hello");
+} finally {
+  client.close();
+  await server.close();
+}
 ~~~
+
+With port 0 the system picks a free port, and `server.clientUrls` holds the resulting address. Leave out the URLs to use the default ports. `await using` closes servers, clients, sessions, locks, and elections at the end of a block.
 
 ## Guides
 

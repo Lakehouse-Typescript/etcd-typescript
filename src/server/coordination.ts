@@ -1,12 +1,12 @@
-import { inRange, int64, prefixEnd } from "../core/bytes.js";
+import { inRange, int64, int64Text, prefixEnd } from "../core/bytes.js";
 import { EtcdError, RpcCode } from "../core/errors.js";
 import type { AuthIdentity } from "../core/auth.js";
-import type { KeyValue, RangeResponse } from "../core/messages.js";
+import type { Int64, Int64Text, KeyValue, RangeResponse } from "../core/messages.js";
 import { LEASE_GRANT_COST, putCost, txnCost } from "../core/quota.js";
 import type { Command } from "../core/state.js";
 import type { Raft } from "../raft/node.js";
 
-export interface LeaderKey { name: Buffer; key: Buffer; rev: string; lease: string }
+export interface LeaderKey { name: Buffer; key: Buffer; rev: Int64Text; lease: Int64Text }
 interface Acquisition { owner: LeaderKey; revision: string }
 
 export class Coordination {
@@ -30,7 +30,7 @@ export class Coordination {
     });
   }
 
-  private range(name: Buffer, identity?: AuthIdentity, maxCreate?: string): RangeResponse {
+  private range(name: Buffer, identity?: AuthIdentity, maxCreate?: Int64): RangeResponse {
     const prefix = Buffer.concat([name, Buffer.from("/")]);
     this.raft.state.auth.requireRange(identity, prefix, prefixEnd(prefix), false);
     return this.raft.state.mvcc.range({
@@ -52,12 +52,12 @@ export class Coordination {
     const key = Buffer.concat([prefix, Buffer.from(lease.toString(16))]);
     const response = await this.apply({ kind: "txn", request: {
       compare: [{ key, target: "CREATE", result: "EQUAL", create_revision: "0" }],
-      success: [{ request_put: { key, value, lease: lease.toString() } }],
+      success: [{ request_put: { key, value, lease: int64Text(lease) } }],
       failure: [{ request_range: { key } }],
-    } }, identity) as { succeeded: boolean; header: { revision: string }; responses: Array<{ response_range?: RangeResponse }> };
+    } }, identity) as { succeeded: boolean; header: { revision: Int64Text }; responses: Array<{ response_range?: RangeResponse }> };
     const rev = response.succeeded ? response.header.revision : response.responses[0]?.response_range?.kvs[0]?.create_revision;
     if (!rev) throw new EtcdError(RpcCode.FailedPrecondition, "etcdserver: session expired");
-    const owner = { name: Buffer.from(name), key, rev, lease: lease.toString() };
+    const owner = { name: Buffer.from(name), key, rev, lease: int64Text(lease) };
     const existing = response.responses[0]?.response_range?.kvs[0];
     if (election && !response.succeeded && existing && !Buffer.from(existing.value).equals(value)) {
       try { await this.proclaim(owner, value, identity); }
@@ -67,7 +67,7 @@ export class Coordination {
       await this.raft.linearizeLocal();
       while (true) {
         if (signal?.aborted) throw new EtcdError(RpcCode.Cancelled, "Request cancelled");
-        const previous = this.range(name, identity, (int64(rev) - 1n).toString()).kvs[0];
+        const previous = this.range(name, identity, int64(rev) - 1n).kvs[0];
         if (!previous) {
           const self = this.raft.state.mvcc.range({ key }).kvs[0];
           if (self?.create_revision !== rev) throw new EtcdError(RpcCode.FailedPrecondition, "etcdserver: session expired");

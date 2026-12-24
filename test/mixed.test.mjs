@@ -148,19 +148,19 @@ test("membership changes and rejections are shared with upstream", { timeout: 60
   if (status.leader !== tsId) await clients[0].maintenance.moveLeader(tsId);
   await retry(async () => assert.equal(servers[0].status().role, "leader"));
   await assert.rejects(clients[0].cluster.update(goId, [peers[1]]), {
-    code: 9, message: "etcdserver: Peer URLs already exists",
+    status: 9, message: "etcdserver: Peer URLs already exists",
   });
   const learner = await clients[0].cluster.add([first], true);
   await assert.rejects(clients[0].cluster.add([second], true), {
-    code: 9, message: "etcdserver: too many learner members in cluster",
+    status: 9, message: "etcdserver: too many learner members in cluster",
   });
   await clients[1].cluster.update(tsId, [peers[1]]);
   await clients[1].maintenance.moveLeader(goId);
   await retry(async () => assert.equal((await clients[0].maintenance.status()).leader, goId));
-  await assert.rejects(clients[1].cluster.promote("123"), { code: 5, message: "etcdserver: member not found" });
-  await assert.rejects(clients[1].cluster.promote(goId), { code: 9, message: "etcdserver: can only promote a learner member" });
+  await assert.rejects(clients[1].cluster.promote("123"), { status: 5, message: "etcdserver: member not found" });
+  await assert.rejects(clients[1].cluster.promote(goId), { status: 9, message: "etcdserver: can only promote a learner member" });
   await assert.rejects(clients[1].cluster.promote(learner.member.ID), {
-    code: 9, message: "etcdserver: can only promote a learner member which is in sync with leader",
+    status: 9, message: "etcdserver: can only promote a learner member which is in sync with leader",
   });
   await clients[0].cluster.remove(learner.member.ID);
   await clients[1].cluster.update(tsId, [peers[1]]);
@@ -184,7 +184,7 @@ test("strict reconfiguration protects quorum and permits removal of a stopped me
     await clients[2].cluster.remove(learner.member.ID);
     await stopGo(1);
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    await assert.rejects(clients[2].cluster.add([second], true), { code: 14, message: "etcdserver: unhealthy cluster" });
+    await assert.rejects(clients[2].cluster.add([second], true), { status: 14, message: "etcdserver: unhealthy cluster" });
     await clients[2].cluster.remove(stoppedId);
     await clients[2].put("/membership/quorum", "healthy");
     assert.equal((await clients[0].get("/membership/quorum")).toString(), "healthy");

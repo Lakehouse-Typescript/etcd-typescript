@@ -1,7 +1,8 @@
 import type { Entry, StateSnapshot } from "../core/state.js";
 import type { AuthIdentity } from "../core/auth.js";
 import type { DecodedRequest } from "./requests.js";
-import type { RaftConfChange } from "./codec.js";
+import type { BoltView } from "../storage/bolt-db.js";
+import type { RaftConfChange, RaftConfState } from "./codec.js";
 
 export interface Member {
   id: string;
@@ -26,12 +27,10 @@ export interface Snapshot {
   configuration: Configuration;
   state: StateSnapshot;
 }
+/** The IDs of a cluster and one of its members, and the first configuration of the cluster. */
 export interface NodeIdentity { clusterId: string; memberId: string; genesis: Configuration }
-export interface PersistentState {
-  hard: HardState;
-  snapshot?: Snapshot;
-  entries: LogEntry[];
-}
+/** A backend file that stays readable until its view is closed, and the place in the log that it belongs to. */
+export interface OpenBackend { index: number; term: number; configuration: Configuration; clusterVersion: string; view: BoltView }
 
 export interface VoteRequest { term: number; candidateId: string; lastIndex: number; lastTerm: number; transfer?: boolean; preVote?: boolean }
 export interface VoteResponse { term: number; granted: boolean }
@@ -41,7 +40,12 @@ export interface AppendRequest {
   entries: LogEntry[]; commitIndex: number;
 }
 export interface AppendResponse { term: number; success: boolean; nextIndex: number; needSnapshot?: boolean }
-export interface SnapshotRequest { term: number; leaderId: string; snapshot: Snapshot }
+/** A snapshot for another member. The transport takes the backend file, the state in memory, or a given snapshot. */
+export interface SnapshotRequest { term: number; leaderId: string; snapshot?: Snapshot; open?(): Promise<OpenBackend>; full?(): Snapshot }
+/** A snapshot from the leader. Without a state, its backend is already in the staged file for this index. */
+export interface ReceivedSnapshot {
+  term: number; leaderId: string; snapshot: Pick<Snapshot, "index" | "term"> & Partial<Snapshot>; membership?: RaftConfState;
+}
 export interface SnapshotResponse { term: number; index: number }
 export interface ProposalResult { index: number; value: unknown }
 export interface PeerHash { revision: string; hash: number; compact_revision: string; hash_revision: string }

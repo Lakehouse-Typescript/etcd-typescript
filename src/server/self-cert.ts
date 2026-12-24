@@ -2,6 +2,7 @@ import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
+import { EtcdServerError } from "../core/errors.js";
 
 function der(tag: number, value: Buffer): Buffer {
   const length: number[] = [];
@@ -48,7 +49,7 @@ function pem(label: string, bytes: Buffer): Buffer {
 }
 
 export function selfSignedTls(dataDir: string, side: "client" | "peer", urls: readonly string[], years = 1): { cert: Buffer; key: Buffer } {
-  if (!Number.isSafeInteger(years) || years < 1) throw new Error("Invalid certificate validity");
+  if (!Number.isSafeInteger(years) || years < 1) throw new EtcdServerError("INVALID_OPTIONS", "Invalid certificate validity");
   const directory = join(dataDir, "fixtures", side), certPath = join(directory, "cert.pem"), keyPath = join(directory, "key.pem");
   if (existsSync(certPath) && existsSync(keyPath)) return { cert: readFileSync(certPath), key: readFileSync(keyPath) };
   const hosts = [...new Set(urls.map((url) => new URL(url).hostname.replace(/^\[|\]$/g, "") || "localhost"))];
@@ -65,7 +66,7 @@ export function selfSignedTls(dataDir: string, side: "client" | "peer", urls: re
     extension("2.5.29.17", sequence(...names)),
   );
   const now = new Date(), expires = new Date(now.getTime() + years * 365 * 24 * 60 * 60 * 1000);
-  if (!Number.isFinite(expires.getTime()) || expires.getUTCFullYear() > 9999) throw new Error("Invalid certificate validity");
+  if (!Number.isFinite(expires.getTime()) || expires.getUTCFullYear() > 9999) throw new EtcdServerError("INVALID_OPTIONS", "Invalid certificate validity");
   const body = sequence(der(0xa0, integer(Buffer.from([2]))), integer(randomBytes(16)), algorithm, subject,
     sequence(time(now), time(expires)), subject, publicKey.export({ type: "spki", format: "der" }), der(0xa3, extensions));
   const signature = sign("sha256", body, privateKey);

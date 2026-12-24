@@ -37,6 +37,10 @@ node bin/etcd-ts.js \
 
 Each member owns a data directory. The server persists Raft entries in the etcd WAL and checkpoints MVCC, membership, leases, and authentication in the etcd backend. The active MVCC index and retained watch history live in memory.
 
+A write is confirmed after its WAL record is on the disk of a majority. Requests that arrive together share one disk synchronization, so throughput grows with the number of parallel writers. The backend is a bbolt file that is changed in place: a checkpoint writes only the changed pages, whatever the size of the database.
+
+A running member keeps `member/snap/db` locked, as etcd does. `etcdutl` and `bbolt` wait for that lock, so stop the member before you use them on its data directory, or run them on a saved snapshot.
+
 On startup, an incomplete final WAL record is backed up with a `.broken` suffix before the valid records are recovered.
 
 ## Three members
@@ -75,7 +79,7 @@ Peer listeners and advertised peer URLs also accept Unix sockets. Use `unix:///r
 Add a learner through the cluster API, then start it with `--initial-cluster-state existing` and an initial cluster containing the current members and the new member. The joining process discovers its assigned ID from the cluster. Promote it after it catches up.
 
 ~~~ts
-const { member } = await client.cluster.add(["https://n4.example.net:2380"], true);
+const { member } = await client.cluster.add(["https://n4.example.net:2380"], { isLearner: true });
 // Start n4 with the shared cluster settings.
 await client.cluster.promote(member.ID);
 ~~~
@@ -86,7 +90,25 @@ Embedded applications can use `createJoiningEtcdServer` for discovery and startu
 
 `--strict-reconfig-check=true` checks quorum health before membership changes. The embedded option is `strictReconfigCheck`, enabled by default. Wait for the voting members to remain connected for five seconds before changing a multi-member cluster.
 
+## Errors of an embedded member
+
+The functions of `etcd-typescript/server` and `start()` throw an `EtcdServerError` with one of these codes:
+
+| `code` | Meaning |
+| --- | --- |
+| `INVALID_OPTIONS` | An option is missing, wrong, or conflicts with another one |
+| `INVALID_DATA_DIR` | The data directory is damaged or belongs to another member |
+| `INVALID_SNAPSHOT` | The bytes for `restoreSnapshot` are damaged or not a snapshot |
+| `DISCOVERY_FAILED` | The other members were not found, or they do not match the options |
+| `FILE_LOCK_UNAVAILABLE` | The file lock was not compiled during the installation |
+| `DATA_DIR_IN_USE` | Another member is using the data directory |
+| `SERVER_CLOSED` | The member was closed or never started |
+
+`waitForReady()` rejects with an `EtcdError` with the code `UNAVAILABLE` when the cluster has no leader within `requestTimeoutMs`. Errors of Node.js keep their own code, such as `EADDRINUSE` for a port that is taken.
+
 ## Client access
+
+An embedded member can listen on port 0. Once `start()` resolves, `server.clientUrls` lists the addresses with the chosen ports, and the member announces them to the cluster unless `advertiseClientUrls` is set.
 
 Client URLs serve native gRPC and the HTTP JSON gateway, including `/health`, `/livez`, `/readyz`, `/version`, and `/metrics`. Set `--listen-client-http-urls` to serve HTTP on separate listeners and reserve client URLs for gRPC. An additional HTTP listener can be configured with `--listen-gateway-url`.
 
@@ -125,7 +147,14 @@ await bootstrap.auth.enable();
 bootstrap.close();
 ~~~
 
-Use a client configured with the user name and password after enabling authentication. Grant application roles the key ranges they need.
+Use a client configured with the user name and password after enabling authentication. Grant application roles the keys they need:
+
+~~~ts
+await client.auth.addRole("app");
+await client.auth.grantPermission("app", { permType: "READWRITE", key: "/app/", prefix: true });
+await client.auth.addUser("web", webPassword);
+await client.auth.grantRole("web", "app");
+~~~
 
 The default simple token lasts 300 seconds. Set `--auth-token-ttl` to choose its lifetime.
 
@@ -171,6 +200,13 @@ The embedded API provides `resolveBootstrap(serverOptions, discoveryOptions)` to
 
 `--snapshot-count` controls the number of Raft entries between snapshots. `--snapshot-catchup-entries` controls the entries retained for lagging peers after a snapshot. `--max-request-bytes` and `--max-txn-ops` configure the write request size and transaction operation limits. The defaults are 1.5 MiB and 128 operations. The programmatic API also accepts heartbeat, election, and request timeouts. Use `--debug` for structured state logs. Call `close()` during application shutdown. The CLI handles SIGINT and SIGTERM.
 
+For a write-heavy member, a smaller snapshot interval and catch-up window can
+reduce the number of Raft entries held in memory. For example, try
+`--snapshot-count=1000 --snapshot-catchup-entries=500` and measure against
+your workload. A lagging peer can catch up through a snapshot. MVCC compaction
+releases old key versions separately, and process RSS can remain above its
+initial value while the runtime retains allocated memory.
+
 Client requests begin after the member publishes its attributes through Raft. The embedded `waitForReady()` method waits for this publication. Separate metrics listeners remain available during startup.
 
 The client listener serves the JSON gateway by default. Set `--enable-grpc-gateway=false` or `enableGrpcGateway: false` to serve gRPC and operational HTTP endpoints alone.
@@ -210,6 +246,12 @@ The server accepts the v3.7 feature gates through `--feature-gates` or the embed
 `--compaction-batch-limit` and `--compaction-sleep-interval` control the size and spacing of physical compaction batches. A physical compaction request waits for the corresponding backend work to finish.
 
 `--backend-bbolt-freelist-type` selects `array` or `map` storage allocation. Set `--bootstrap-defrag-threshold-megabytes` to a positive value to reclaim that amount of free backend space at startup. The embedded options are `freelistType` and `bootstrapDefragThresholdMegabytes`.
+
+Node.js keeps memory for short-lived objects, which adds up under constant load. A smaller young generation lowers the memory of a member without a measurable cost in speed: with 20,000 keys under load it went from about 420 MB to 240 MB.
+
+~~~sh
+NODE_OPTIONS=--max-semi-space-size=4 npx etcd-ts --data-dir ./data/default
+~~~
 
 WAL and backend writes use filesystem synchronization by default. `--memory-mlock` keeps backend pages resident when the operating system permits locking. Set `--unsafe-no-fsync` to skip synchronization for disposable workloads.
 

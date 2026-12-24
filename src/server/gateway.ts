@@ -5,14 +5,14 @@ import { listenTcp, trackConnections } from "../core/listener.js";
 import { TLSSocket } from "node:tls";
 import { StringDecoder } from "node:string_decoder";
 import type * as grpc from "@grpc/grpc-js";
-import { EtcdError, RpcCode } from "../core/errors.js";
+import { EtcdError, EtcdServerError, RpcCode } from "../core/errors.js";
+import { listenUrl } from "./config.js";
 import { acceptCertificate } from "../core/revocation.js";
 import { unixAddress, type UnixAddress } from "../protocol/address.js";
 import { jsonRequest, jsonResponse, method, type ServiceName } from "../protocol/schema.js";
 import { parseJson } from "../protocol/json.js";
 import type { ClientTlsOptions } from "./grpc.js";
 import { ETCD_VERSION, type RpcContext, type RpcRouter, type Wire } from "./rpc.js";
-import { snapshotChunks } from "./snapshot.js";
 import { streamError, WatchStream } from "./watch.js";
 import { handleProfiler } from "./profiling.js";
 import type { ClientReadiness } from "./readiness.js";
@@ -30,10 +30,14 @@ interface GatewayResponse extends EventEmitter {
   end(): unknown;
   end(chunk: string | Buffer): unknown;
 }
+/** Who may use the JSON gateway. */
 export interface GatewayAccessOptions {
-  cors?: readonly string[];
-  hostWhitelist?: readonly string[];
-  enablePprof?: boolean;
+  /** The origins that browsers may call from. Default: every origin. */
+  cors?: readonly string[] | undefined;
+  /** The host names that requests may use. Default: every host. */
+  hostWhitelist?: readonly string[] | undefined;
+  /** Serves CPU and heap profiles below `/debug/pprof`. Default: `false`. */
+  enablePprof?: boolean | undefined;
 }
 
 const routes: Record<string, Route> = {
@@ -173,7 +177,7 @@ class HttpWatch extends EventEmitter {
     this.on("error", (error: unknown) => sendError(response, error));
   }
   get cancelled(): boolean { return this.response.destroyed || this.response.writableEnded; }
-  write(value: Wire): boolean { return this.response.write(json({ result: jsonResponse("Watch", "Watch", value) }) + "\n"); }
+  write(value: Wire): boolean { return this.cancelled || this.response.write(json({ result: jsonResponse("Watch", "Watch", value) }) + "\n"); }
   end(): void { this.response.end(); }
 }
 
@@ -183,6 +187,8 @@ export class Gateway {
     private readonly readiness?: ClientReadiness) {}
 
   readonly handleRequest = (request: GatewayRequest, response: GatewayResponse): void => {
+    // A client can go away at any moment. Without a listener that would end the process.
+    response.on("error", () => {});
     const handle = (ready: boolean) => {
       if (response.destroyed || response.writableEnded) return;
       if (!ready) { sendError(response, new EtcdError(RpcCode.Unavailable, "etcdserver: server stopped")); return; }
@@ -349,7 +355,9 @@ export class Gateway {
       response.setHeader("cache-control", "no-cache");
       const stream = new HttpWatch(response);
       new WatchStream(stream as unknown as grpc.ServerDuplexStream<Wire, Wire>, this.router, context);
-      for await (const message of messages(request)) stream.emit("data", decodeMessage(service, operation, message));
+      // An error also ends the watches, which would otherwise go on writing.
+      try { for await (const message of messages(request)) stream.emit("data", decodeMessage(service, operation, message)); }
+      catch (error) { stream.emit("error", error); }
       return;
     }
     if (service === "Lease" && operation === "LeaseKeepAlive") {
@@ -369,9 +377,11 @@ export class Gateway {
     }
     if (service === "Maintenance" && operation === "Snapshot") {
       const snapshot = await this.router.snapshot(context);
-      const header = this.router.header();
       response.writeHead(200, { "content-type": "application/json" });
-      for (const chunk of snapshotChunks(snapshot, header)) await send(response, jsonResponse(service, operation, chunk), controller.signal);
+      for await (const chunk of snapshot) {
+        if (controller.signal.aborted) return;
+        await send(response, jsonResponse(service, operation, chunk), controller.signal);
+      }
       response.end();
       return;
     }
@@ -401,11 +411,9 @@ export class GatewayServer {
   constructor(address: string, router: RpcRouter, tls?: ClientTlsOptions, operationalOnly = false, access?: GatewayAccessOptions,
     readiness?: ClientReadiness, private readonly reusePort = false) {
     this.unix = unixAddress(address);
-    this.url = new URL(address);
-    if (!this.unix && (!["http:", "https:"].includes(this.url.protocol) || !this.url.hostname || this.url.username || this.url.password ||
-      this.url.pathname !== "/" || this.url.search || this.url.hash)) throw new Error("Invalid gateway URL");
+    this.url = new URL(listenUrl(address, operationalOnly ? "metrics" : "gateway"));
     this.secure = this.unix?.secure ?? this.url.protocol === "https:";
-    if (this.secure && !tls) throw new Error("Gateway TLS credentials are required");
+    if (this.secure && !tls) throw new EtcdServerError("INVALID_OPTIONS", "Gateway TLS credentials are required");
     const handle = new Gateway(router, tls, operationalOnly, access, readiness).handleRequest;
     this.server = this.secure
       ? http2.createSecureServer({ ...tls, cert: tls!.cert, key: tls!.key, ...(tls?.ca ? { ca: tls.ca } : {}),

@@ -14,11 +14,11 @@ The embedded server also offers a TypeScript peer transport for deployments that
 
 ## Verification
 
-`npm test` exercises the local server and client. The reference suite compares behavior with etcd v3.7.0 and exercises mixed clusters, membership, snapshot recovery, and data-directory handoff.
+`npm test` exercises the local server and client. It includes members that are killed while they write, and database commits that are cut off at every write. The reference suite compares behavior with etcd v3.7.0 and exercises mixed clusters, membership, snapshot recovery, and data-directory handoff.
 
 Run `npm run check:protocol` after installing development dependencies to compare every message field, enum, service, streaming method, and HTTP gateway route with the bundled v3.7.0 definitions.
 
-The audit covers all 117 messages, 261 fields, 10 enums, 8 services, 49 RPC methods, and 51 gateway routes. The reference suite also compares transaction revisions, compaction, watch fragments, lease timing, authentication, and cluster operations with the release server.
+The tests also compare the message encoder with protobufjs, byte for byte. The audit covers all 117 messages, 261 fields, 10 enums, 8 services, 49 RPC methods, and 51 gateway routes. The reference suite also compares transaction revisions, compaction, watch fragments, lease timing, authentication, and cluster operations with the release server.
 
 ~~~sh
 ETCD_REFERENCE_BINARY=/path/to/etcd \

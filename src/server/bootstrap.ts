@@ -4,7 +4,7 @@ import { join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CompactedError, EtcdClient } from "../client/client.js";
 import type { ClientTls } from "../client/endpoint.js";
-import { EtcdError, RpcCode } from "../core/errors.js";
+import { EtcdError, EtcdServerError, RpcCode } from "../core/errors.js";
 import type { KeyValue } from "../core/messages.js";
 import { memberId } from "../raft/identity.js";
 import { peerOrigin, peerUrl } from "../raft/peer.js";
@@ -13,21 +13,36 @@ import { storedWalIdentity } from "../storage/wal.js";
 import { identityFor } from "./config.js";
 import type { ServerOptions } from "./index.js";
 
+/** How members find each other without a fixed `initialCluster`: through another etcd cluster (`endpoints` and `token`) or through DNS (`srv`). */
 export interface DiscoveryOptions {
-  endpoints?: readonly string[];
-  token?: string;
-  srv?: string;
-  srvName?: string;
-  username?: string;
-  password?: string;
-  tls?: ClientTls;
-  insecureTransport?: boolean;
-  insecureSkipTlsVerify?: boolean;
-  dialTimeoutMs?: number;
-  requestTimeoutMs?: number;
-  keepAliveMs?: number;
-  keepAliveTimeoutMs?: number;
-  signal?: AbortSignal;
+  /** The client URLs of the etcd cluster that holds the list of members. */
+  endpoints?: readonly string[] | undefined;
+  /** The name of the new cluster in that list. */
+  token?: string | undefined;
+  /** The domain with the SRV records of the members. */
+  srv?: string | undefined;
+  /** A suffix for the service name of the SRV records. */
+  srvName?: string | undefined;
+  /** The user for `endpoints`. */
+  username?: string | undefined;
+  /** The password for `endpoints`. */
+  password?: string | undefined;
+  /** Certificates for `endpoints`. */
+  tls?: ClientTls | undefined;
+  /** Connects without TLS unless `tls` is given. Use `false` for TLS with the certificate authorities of Node.js. Default: `true`. */
+  insecureTransport?: boolean | undefined;
+  /** Accepts any certificate of `endpoints`. Default: `false`. */
+  insecureSkipTlsVerify?: boolean | undefined;
+  /** Milliseconds to wait for one endpoint. Default: 2000. */
+  dialTimeoutMs?: number | undefined;
+  /** Milliseconds for one request. Default: 5000. */
+  requestTimeoutMs?: number | undefined;
+  /** Milliseconds between pings. Default: 2000. */
+  keepAliveMs?: number | undefined;
+  /** Milliseconds to wait for the answer to a ping. Default: 6000. */
+  keepAliveTimeoutMs?: number | undefined;
+  /** Stops waiting for the other members. */
+  signal?: AbortSignal | undefined;
 }
 
 interface DnsResolver {
@@ -49,7 +64,7 @@ function clusterMap(entries: readonly string[]): Record<string, string[]> {
   const result: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
   for (const entry of entries.flatMap((value) => value.split(","))) {
     const split = entry.indexOf("=");
-    if (split < 1) throw new Error("Invalid discovery member");
+    if (split < 1) throw new EtcdServerError("DISCOVERY_FAILED", "Invalid discovery member");
     const name = entry.slice(0, split), url = peerOrigin(peerUrl(entry.slice(split + 1)));
     (result[name] ??= []).push(url);
   }
@@ -61,7 +76,7 @@ export async function resolveDnsCluster(domain: string, serviceName: string, nam
   const local = new Map<string, string>();
   for (const value of urls) {
     const url = peerUrl(value), host = url.hostname.replace(/^\[|\]$/g, "");
-    if (!["http:", "https:"].includes(url.protocol)) throw new Error("DNS discovery requires TCP peer URLs");
+    if (!["http:", "https:"].includes(url.protocol)) throw new EtcdServerError("INVALID_OPTIONS", "DNS discovery requires TCP peer URLs");
     const port = url.port || (url.protocol === "https:" ? "443" : "80");
     for (const address of await dns.addresses(host)) local.set(address + ":" + port, url.protocol);
   }
@@ -85,20 +100,20 @@ export async function resolveDnsCluster(domain: string, serviceName: string, nam
     }
   }
   const cluster = clusterMap(entries);
-  if (!Object.hasOwn(cluster, name)) throw new Error("The local member was not found in DNS discovery");
+  if (!Object.hasOwn(cluster, name)) throw new EtcdServerError("DISCOVERY_FAILED", "The local member was not found in DNS discovery");
   return cluster;
 }
 
 function discoveryEndpoints(options: DiscoveryOptions): string[] {
   const secure = options.insecureTransport === false || Boolean(options.tls) || Boolean(options.insecureSkipTlsVerify);
   return (options.endpoints ?? []).map((value) => {
-    if (!value.trim()) throw new Error("Discovery endpoints must not be empty");
+    if (!value.trim()) throw new EtcdServerError("INVALID_OPTIONS", "Discovery endpoints must not be empty");
     const unix = unixAddress(value);
     if (unix) return secure && !unix.secure ? "unixs:" + value.slice("unix:".length) : value;
     const source = value.includes("://") ? value : "http://" + value;
-    const url = new URL(source);
-    if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) throw new Error("Invalid discovery endpoint");
+    const url = URL.canParse(source) ? new URL(source) : undefined;
+    if (!url || !["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) throw new EtcdServerError("INVALID_OPTIONS", "Invalid discovery endpoint: " + value);
     const port = source.match(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*:(\d+)(?:\/|$)/i)?.[1];
     if (secure) url.protocol = "https:";
     return url.protocol + "//" + url.hostname + (port ? ":" + port : "");
@@ -111,7 +126,7 @@ async function retry<T>(action: () => Promise<T>, signal?: AbortSignal): Promise
     signal?.throwIfAborted();
     try { return await action(); }
     catch (error) {
-      if (!(error instanceof EtcdError) || error.code !== RpcCode.Unavailable && error.code !== RpcCode.DeadlineExceeded) throw error;
+      if (!(error instanceof EtcdError) || error.status !== RpcCode.Unavailable && error.status !== RpcCode.DeadlineExceeded) throw error;
       await delay(wait, undefined, signal ? { signal } : undefined);
       wait = Math.min(wait * 2, 30_000);
     }
@@ -148,20 +163,20 @@ async function registryCluster(options: ServerOptions, discovery: DiscoveryOptio
   try {
     const read = async () => {
       const size = await retry(() => client.get(posix.join(prefix, "_config/size"), callOptions), discovery.signal);
-      if (!size) throw new Error("Discovery cluster size was not found");
+      if (!size) throw new EtcdServerError("DISCOVERY_FAILED", "Discovery cluster size was not found");
       const count = Number(size.toString());
-      if (!/^\+?\d+$/.test(size.toString()) || !Number.isSafeInteger(count) || count <= 0) throw new Error("Invalid discovery cluster size");
-      const response = await retry(() => client.getPrefix(membersKey, {}, callOptions), discovery.signal);
+      if (!/^\+?\d+$/.test(size.toString()) || !Number.isSafeInteger(count) || count <= 0) throw new EtcdServerError("DISCOVERY_FAILED", "Invalid discovery cluster size");
+      const response = await retry(() => client.getPrefix(membersKey, callOptions), discovery.signal);
       const members = registered(response.kvs).sort((a, b) => a.revision < b.revision ? -1 : a.revision > b.revision ? 1 : 0);
       const index = members.findIndex((member) => member.key === selfKey);
-      if (index >= count || index < 0 && members.length >= count) throw new Error("Discovery cluster is full");
+      if (index >= count || index < 0 && members.length >= count) throw new EtcdServerError("DISCOVERY_FAILED", "Discovery cluster is full");
       return { count, members, revision: response.header.revision };
     };
     await read();
-    await retry(() => client.put(selfKey, config, {}, callOptions), discovery.signal);
+    await retry(() => client.put(selfKey, config, callOptions), discovery.signal);
     let state = await read();
     while (state.members.length < state.count) {
-      const revision = (BigInt(state.revision) + 1n).toString();
+      const revision = BigInt(state.revision) + 1n;
       try {
         for await (const response of client.watch(membersKey, { prefix: true, startRevision: revision, ...callOptions })) {
           if (response.events?.length) break;
@@ -174,11 +189,12 @@ async function registryCluster(options: ServerOptions, discovery: DiscoveryOptio
   } finally { client.close(); }
 }
 
+/** Finds the members of a new cluster and returns the options for `createEtcdServer` with `initialCluster` filled in. With `endpoints` it waits until all members have registered. */
 export async function resolveBootstrap(options: ServerOptions, discovery: DiscoveryOptions = {}): Promise<ServerOptions> {
   const registry = Boolean(discovery.endpoints?.length), dns = Boolean(discovery.srv);
-  if (registry !== Boolean(discovery.token)) throw new Error("Discovery endpoints and token are both required");
-  if ((registry && dns) || ((registry || dns) && options.initialCluster)) throw new Error("Choose one cluster bootstrap method");
-  if ((registry || dns) && options.joining) throw new Error("Discovery cannot be used when joining an existing cluster");
+  if (registry !== Boolean(discovery.token)) throw new EtcdServerError("INVALID_OPTIONS", "Discovery endpoints and token are both required");
+  if ((registry && dns) || ((registry || dns) && options.initialCluster)) throw new EtcdServerError("INVALID_OPTIONS", "Choose one cluster bootstrap method");
+  if ((registry || dns) && options.joining) throw new EtcdServerError("INVALID_OPTIONS", "Discovery cannot be used when joining an existing cluster");
   if (!registry && !dns) return options;
   const configured = { ...options, ...(registry ? { clusterToken: discovery.token! } : {}),
     ...(dns && !options.peerTls?.ca ? { peerServerName: discovery.srv! } : {}) };

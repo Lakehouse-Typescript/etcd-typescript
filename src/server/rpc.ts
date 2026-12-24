@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
 import { passwordHash, type AuthCommand, type AuthIdentity } from "../core/auth.js";
-import { int64 } from "../core/bytes.js";
-import { EtcdError, RpcCode } from "../core/errors.js";
-import type { DeleteRequest, PutRequest, RangeRequest, TxnRequest } from "../core/messages.js";
+import { int64, int64Text } from "../core/bytes.js";
+import { EtcdError, EtcdServerError, RpcCode } from "../core/errors.js";
+import type { DeleteRequest, PutRequest, RangeRequest, RequestOp, TxnRequest } from "../core/messages.js";
 import { validatePut, validateRange, validateTxn } from "../core/mvcc.js";
 import { LEASE_GRANT_COST, putCost, txnCost } from "../core/quota.js";
 import type { Command } from "../core/state.js";
@@ -13,8 +12,7 @@ import { unixAddress } from "../protocol/address.js";
 import type { Configuration, Member, MembershipChange } from "../raft/types.js";
 import type { ServiceName } from "../protocol/schema.js";
 import { Coordination, type LeaderKey } from "./coordination.js";
-import { hashBackend } from "../storage/hash.js";
-import { exportEtcdSnapshot } from "../storage/export.js";
+import { snapshotChunks } from "./snapshot.js";
 import { ServerMetrics } from "./metrics.js";
 import type { ServerTracing } from "./tracing.js";
 
@@ -51,7 +49,7 @@ function txnRequest(r: Wire, depth = 0): TxnRequest {
     ...(op.request_put ? { request_put: putRequest(op.request_put) } : {}),
     ...(op.request_delete_range ? { request_delete_range: deleteRequest(op.request_delete_range) } : {}),
     ...(op.request_txn ? { request_txn: txnRequest(op.request_txn, depth + 1) } : {}),
-  }));
+  }) as object as RequestOp);
   return {
     compare: (r.compare ?? []).map((c: Wire) => ({
       ...c, key: buffer(c.key), ...(c.range_end === undefined ? {} : { range_end: buffer(c.range_end) }),
@@ -86,7 +84,7 @@ export class RpcRouter {
     private readonly log: (event: string, fields: Record<string, unknown>) => void = () => {}, extensiveMetrics = false,
     readonly tracing?: ServerTracing) {
     if (!Number.isFinite(warningUnaryRequestDurationMs) || warningUnaryRequestDurationMs < 0) {
-      throw new Error("Invalid unary request warning duration");
+      throw new EtcdServerError("INVALID_OPTIONS", "Invalid unary request warning duration");
     }
     this.metrics = new ServerMetrics(extensiveMetrics);
     this.coordination = new Coordination(raft, (cost) => this.checkQuota(cost));
@@ -116,7 +114,7 @@ export class RpcRouter {
     if (this.stopHealthOnDefrag && this.defragmenting === 1) this.notifyHealth();
     try {
       if (this.stopHealthOnDefrag) await new Promise<void>((resolve) => setImmediate(resolve));
-      this.raft.defragment();
+      await this.raft.defragment();
     } finally {
       this.defragmenting--;
       if (this.stopHealthOnDefrag && this.defragmenting === 0) this.notifyHealth();
@@ -260,15 +258,15 @@ export class RpcRouter {
         try { value = await this.apply(command, identity); }
         catch (error) {
           if (name === "Compact" && r.physical && error instanceof EtcdError &&
-            error.code === RpcCode.OutOfRange && error.message.includes("required revision has been compacted")) {
+            error.status === RpcCode.OutOfRange && error.message.includes("required revision has been compacted")) {
             await this.raft.state.mvcc.waitCompaction();
-            this.raft.flushBackend();
+            await this.raft.flushBackend();
           }
           throw error;
         }
         if (name === "Compact" && r.physical) {
           await this.raft.state.mvcc.waitCompaction(int64(r.revision));
-          this.raft.flushBackend();
+          await this.raft.flushBackend();
         }
         return this.decorate(name === "Compact" ? { header: value } : value);
       }
@@ -288,11 +286,8 @@ export class RpcRouter {
             const id = int64(r.ID);
             if (r.keys) this.raft.state.authorizeLease(identity, id, false);
             const ttl = (await this.raft.execute({ kind: "leaseTtl", id: id.toString() })).value as { ttl: string; granted: string };
-            const keys = r.keys ? this.raft.state.mvcc.range({ key: Buffer.from([0]), range_end: Buffer.from([0]) }).kvs
-              .filter((kv) => int64(kv.lease) === id).map((kv) => {
-                this.raft.state.auth.requireRange(identity, kv.key, undefined, false);
-                return kv.key;
-              }) : [];
+            const keys = r.keys ? this.raft.state.mvcc.leaseKeys(id) : [];
+            for (const key of keys) this.raft.state.auth.requireRange(identity, key, undefined, false);
             return this.decorate({ ID: id.toString(), TTL: ttl.ttl, grantedTTL: ttl.granted, keys });
           }
           case "LeaseLeases":
@@ -308,7 +303,7 @@ export class RpcRouter {
       case "Election":
         try { return await this.coordinationRequest(service, name, r, identity, context.signal); }
         catch (error) {
-          if (error instanceof EtcdError && error.code !== RpcCode.Unknown) throw new EtcdError(RpcCode.Unknown, error.message);
+          if (error instanceof EtcdError && error.status !== RpcCode.Unknown) throw new EtcdError(RpcCode.Unknown, error.message);
           throw error;
         }
       default: return invalid("expected a unary method");
@@ -340,7 +335,7 @@ export class RpcRouter {
         if (name === "Proclaim" || name === "Resign") {
           if (!r.leader) throw new EtcdError(RpcCode.Unknown, '"leader" field must be provided');
           const leader: LeaderKey = { name: buffer(r.leader.name), key: buffer(r.leader.key),
-            rev: int64(r.leader.rev).toString(), lease: int64(r.leader.lease).toString() };
+            rev: int64Text(int64(r.leader.rev)), lease: int64Text(int64(r.leader.lease)) };
           if (name === "Proclaim") await this.coordination.proclaim(leader, buffer(r.value), identity);
           else await this.coordination.resign(leader, identity);
           return this.decorate({});
@@ -458,8 +453,8 @@ export class RpcRouter {
     this.admin(identity);
     if (name === "Defragment") { await this.defragment(); return {}; }
     if (name === "Hash" || name === "HashKV") {
-      return this.decorate(name === "HashKV" ? state.mvcc.hash(int64(r.revision))
-        : { hash: hashBackend(exportEtcdSnapshot(this.raft.exportSnapshot())) });
+      return this.decorate(name === "HashKV" ? await state.mvcc.hash(int64(r.revision))
+        : { hash: await this.raft.hashBackend() });
     }
     if (name === "MoveLeader") {
       if (!this.raft.isLeader) throw new EtcdError(RpcCode.FailedPrecondition, "etcdserver: not leader");
@@ -487,14 +482,13 @@ export class RpcRouter {
     return invalid("unknown maintenance method");
   }
 
-  async snapshot(context: RpcContext): Promise<Buffer> {
+  /** Opens a snapshot. The file stays pinned until the caller has read the messages, or stops early. */
+  async snapshot(context: RpcContext): Promise<AsyncGenerator<Wire>> {
     const identity = await this.authorize(context);
     this.admin(identity);
     await this.raft.linearizeLocal();
     this.admin(identity);
-    this.raft.flushBackend();
-    const snapshot = this.raft.exportSnapshot();
-    const data = exportEtcdSnapshot(snapshot, this.raft.storageSize().total);
-    return Buffer.concat([data, createHash("sha256").update(data).digest()]);
+    const { view } = await this.raft.openBackend();
+    return snapshotChunks(view, this.header());
   }
 }

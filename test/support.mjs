@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { randomBytes, randomInt } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,21 +8,24 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { EtcdClient } from "../dist/index.js";
 import { createEtcdServer } from "../dist/server/index.js";
+import { crc32c } from "../dist/core/hash.js";
+import { BoltReader } from "../dist/storage/bolt.js";
+
+// Test files run at the same time, and a port is free for a moment before its server listens. Each process therefore takes
+// ports from its own part of the range below the one that the system uses for connections.
+const PART = 250, PARTS = 80, firstPort = 12000 + process.pid % PARTS * PART;
+let nextPort = 0;
 
 export async function ports(count) {
   const listeners = [];
   try {
-    for (let i = 0; i < count; i++) {
-      for (let attempt = 0; ; attempt++) {
-        const server = createServer();
-        try {
-          const port = attempt < 100 ? randomInt(30000, 32768) : 0;
-          await new Promise((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", resolve));
-          listeners.push(server);
-          break;
-        } catch (error) {
-          if (error.code !== "EADDRINUSE" || attempt >= 100) throw error;
-        }
+    for (let tries = 0; listeners.length < count; tries++) {
+      const server = createServer(), port = firstPort + nextPort++ % PART;
+      try {
+        await new Promise((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", resolve));
+        listeners.push(server);
+      } catch (error) {
+        if (error.code !== "EADDRINUSE" || tries >= PART) throw error;
       }
     }
     return listeners.map((server) => server.address().port);
@@ -167,5 +170,19 @@ export function normalize(value) {
 
 export async function outcome(action) {
   try { return { value: normalize(await action()) }; }
-  catch (error) { return { code: error.code ?? "unexpected", message: error.message }; }
+  catch (error) { return { code: error.status ?? error.code ?? "unexpected", message: error.message }; }
+}
+
+/** etcd's `Hash` of a snapshot, computed from the whole file. */
+export function hashBackend(data) {
+  const backend = new BoltReader(data);
+  let hash = 0;
+  for (const name of backend.bucketNames()) {
+    hash = crc32c(Buffer.from(name), hash);
+    for (const { key, value } of backend.bucket(name)) {
+      if (name === "meta" && ["consistent_index", "term", "storageVersion"].includes(key.toString())) continue;
+      hash = crc32c(value, crc32c(key, hash));
+    }
+  }
+  return hash;
 }

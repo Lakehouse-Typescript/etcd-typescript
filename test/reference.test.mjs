@@ -10,8 +10,7 @@ import { EtcdClient, compare, op } from "../dist/index.js";
 import { healthService, method } from "../dist/protocol/schema.js";
 import { createEtcdServer, restoreSnapshot } from "../dist/server/index.js";
 import { identityFor } from "../dist/server/config.js";
-import { hashBackend } from "../dist/storage/hash.js";
-import { native, normalize, outcome, pair, ports, reference, retry, url } from "./support.mjs";
+import { hashBackend, native, normalize, outcome, pair, ports, reference, retry, url } from "./support.mjs";
 
 if (!process.env.ETCD_REFERENCE_BINARY) throw new Error("Set ETCD_REFERENCE_BINARY to the etcd v3.7.0 server binary");
 
@@ -133,9 +132,9 @@ test("default request limits match upstream", () => pair(async (a, b) => {
   for (const client of [a, b]) {
     await client.put("/large", Buffer.alloc(1024 * 1024, 1));
     await assert.rejects(client.put("/large", Buffer.alloc(1_572_864, 2)), {
-      code: 3, message: "etcdserver: request is too large",
+      status: 3, message: "etcdserver: request is too large",
     });
-    await assert.rejects(client.put("/large", Buffer.alloc(3 * 1024 * 1024)), { code: 8 });
+    await assert.rejects(client.put("/large", Buffer.alloc(3 * 1024 * 1024)), { status: 8 });
     assert.equal((await client.get("/large")).length, 1024 * 1024);
   }
 }));
@@ -145,13 +144,13 @@ test("backend quota alarms cap writes and can be disarmed", () => pair(async (a,
     assert.equal((await client.maintenance.status()).dbSizeQuota, "1048576");
     await client.put("/quota", "small");
     await assert.rejects(client.put("/large", Buffer.alloc(1024 * 1024)), {
-      code: grpc.status.RESOURCE_EXHAUSTED, message: "etcdserver: mvcc: database space exceeded",
+      status: grpc.status.RESOURCE_EXHAUSTED, message: "etcdserver: mvcc: database space exceeded",
     });
     const { alarms } = await client.maintenance.alarms();
     assert.equal(alarms.length, 1);
     assert.equal(alarms[0].alarm, "NOSPACE");
     assert.deepEqual((await client.maintenance.status()).errors, [`memberID:${alarms[0].memberID}  alarm:NOSPACE`]);
-    await assert.rejects(client.put("/quota", "blocked"), { code: grpc.status.RESOURCE_EXHAUSTED });
+    await assert.rejects(client.put("/quota", "blocked"), { status: grpc.status.RESOURCE_EXHAUSTED });
     assert.equal((await client.get("/quota")).toString(), "small");
     await client.delete("/quota");
     await client.maintenance.defragment();
@@ -227,7 +226,7 @@ test("range streams match upstream chunk boundaries and final counts", () => pai
     assert.deepEqual(actual, expected, JSON.stringify(options));
   }
   for (const options of [{ sort_order: "DESCEND" }, { min_mod_revision: "2" }]) {
-    for (const client of [a, b]) await assert.rejects(collect(client, options), { code: grpc.status.UNIMPLEMENTED });
+    for (const client of [a, b]) await assert.rejects(collect(client, options), { status: grpc.status.UNIMPLEMENTED });
   }
 }));
 
@@ -388,7 +387,7 @@ test("periodic compaction retains recent revisions", () => pair(async (a, b) => 
   for (const client of [a, b]) {
     await retry(async () => {
       await assert.rejects(client.range({ key: Buffer.from("/compact"), revision: "2" }),
-        { code: grpc.status.OUT_OF_RANGE, message: "etcdserver: mvcc: required revision has been compacted" });
+        { status: grpc.status.OUT_OF_RANGE, message: "etcdserver: mvcc: required revision has been compacted" });
     }, 5000);
     assert.equal((await client.get("/compact")).toString(), "4");
   }
@@ -714,10 +713,10 @@ test("elections reuse and update a session value", () => pair(async (a, b) => {
   await same(a, b, (client) => client.rpc("Election", "Leader", { name: Buffer.alloc(0) }));
   for (const client of [a, b]) {
     await assert.rejects(client.rpc("Election", "Leader", { name: Buffer.from("missing") }),
-      { code: grpc.status.UNKNOWN, message: "election: no leader" });
+      { status: grpc.status.UNKNOWN, message: "election: no leader" });
     for (const method of ["Proclaim", "Resign"]) {
       await assert.rejects(client.rpc("Election", method, {}),
-        { code: grpc.status.UNKNOWN, message: '"leader" field must be provided' });
+        { status: grpc.status.UNKNOWN, message: '"leader" field must be provided' });
     }
   }
 }));

@@ -19,17 +19,18 @@
     "native/",
     "binding.gyp",
     "README.md",
+    "CHANGELOG.md",
     "NOTICE",
     "LICENSE"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     },
     "./server": {
       "types": "./dist/server/index.d.ts",
-      "import": "./dist/server/index.js"
+      "default": "./dist/server/index.js"
     }
   },
   "bin": {
@@ -41,8 +42,8 @@
     "build": "node scripts/compile-proto.mjs && tsc -p tsconfig.json",
     "generate:proto": "node scripts/generate-proto.mjs",
     "check:protocol": "node scripts/check-protocol.mjs",
-    "test": "npm run build && node --test --test-concurrency=1 test/regressions.test.mjs test/native.test.mjs test/storage.test.mjs test/versions.test.mjs test/compactor.test.mjs test/lease-checkpoint.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs test/features.test.mjs test/server-cli.test.mjs test/profiling.test.mjs test/metrics.test.mjs test/tokens.test.mjs test/tls.test.mjs test/peer-certificates.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/logging.test.mjs test/operations.test.mjs",
-    "test:reference": "npm run build && node --test --test-concurrency=1 test/reference.test.mjs test/mixed.test.mjs test/disk.test.mjs test/membership.test.mjs test/cli-interop.test.mjs test/tls.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs",
+    "test": "npm run build && node --test --test-concurrency=4 test/regressions.test.mjs test/native.test.mjs test/storage.test.mjs test/bolt-db.test.mjs test/wal-flush.test.mjs test/codec.test.mjs test/crash.test.mjs test/robustness.test.mjs test/raft-recovery.test.mjs test/versions.test.mjs test/compactor.test.mjs test/lease-checkpoint.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs test/features.test.mjs test/server-cli.test.mjs test/profiling.test.mjs test/metrics.test.mjs test/tokens.test.mjs test/tls.test.mjs test/peer-certificates.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/logging.test.mjs test/operations.test.mjs",
+    "test:reference": "npm run build && node --test --test-concurrency=4 test/reference.test.mjs test/mixed.test.mjs test/disk.test.mjs test/membership.test.mjs test/cli-interop.test.mjs test/tls.test.mjs test/unix.test.mjs test/bootstrap.test.mjs test/force-cluster.test.mjs test/lease-list.test.mjs test/election-observe.test.mjs test/client-streams.test.mjs test/listeners.test.mjs",
     "test:cluster-regressions": "npm run build && node --test --test-concurrency=1 test/cluster-regressions.test.mjs",
     "test:upstream": "npm run build && node scripts/test-upstream.mjs",
     "test:upstream:cluster": "npm run build && node scripts/test-upstream.mjs cluster",
@@ -58,18 +59,18 @@
     "typescript": ">=5.9.3"
   },
   "dependencies": {
-    "@grpc/grpc-js": ">=1.14.7",
-    "@grpc/proto-loader": ">=0.8.1",
-    "@opentelemetry/api": ">=1.9.0",
-    "@opentelemetry/core": ">=2.8.0",
-    "@opentelemetry/exporter-trace-otlp-grpc": ">=0.219.0",
-    "@opentelemetry/resources": ">=2.8.0",
-    "@opentelemetry/sdk-trace-base": ">=2.8.0",
-    "bcryptjs": ">=3.0.3",
-    "yaml": ">=2.8.1"
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/core": "^2.8.0",
+    "@opentelemetry/exporter-trace-otlp-grpc": "^0.219.0",
+    "@opentelemetry/resources": "^2.8.0",
+    "@opentelemetry/sdk-trace-base": "^2.8.0",
+    "bcryptjs": "^3.0.3",
+    "yaml": "^2.8.1"
   },
   "optionalDependencies": {
-    "bcrypt": ">=6.0.0"
+    "bcrypt": "^6.0.0"
   },
   "repository": {
     "type": "git",

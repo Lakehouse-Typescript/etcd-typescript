@@ -1,3 +1,4 @@
+import { EtcdServerError } from "../core/errors.js";
 import { isIP } from "node:net";
 
 export const featureDefaults = {
@@ -12,7 +13,9 @@ export const featureDefaults = {
   TxnModeWriteWithSharedBuffer: true,
 };
 
+/** The features of etcd 3.7 and whether they are on. */
 export type FeatureGates = typeof featureDefaults;
+/** Features to turn on or off. */
 export type FeatureOverrides = Partial<FeatureGates>;
 type Feature = keyof FeatureGates;
 
@@ -25,10 +28,10 @@ export function featureGates(value: string): FeatureOverrides {
     const [name, raw, ...rest] = part.split("=");
     const key = name?.trim(), text = raw?.trim();
     if (!key || !text || rest.length || !/^(?:1|0|t|f|T|F|true|false|TRUE|FALSE|True|False)$/.test(text)) {
-      throw new Error("Invalid feature gate");
+      throw new EtcdServerError("INVALID_OPTIONS", "Invalid feature gate");
     }
     if (key !== "AllAlpha" && key !== "AllBeta" && !Object.hasOwn(featureDefaults, key)) {
-      throw new Error("Unrecognized feature gate: " + key);
+      throw new EtcdServerError("INVALID_OPTIONS", "Unrecognized feature gate: " + key);
     }
     entries.set(key, /^(?:1|t|T|true|TRUE|True)$/.test(text));
   }
@@ -43,11 +46,11 @@ export function featureGates(value: string): FeatureOverrides {
 
 export function resolveFeatures(overrides: FeatureOverrides = {}): FeatureGates {
   for (const [key, value] of Object.entries(overrides)) {
-    if (!Object.hasOwn(featureDefaults, key) || typeof value !== "boolean") throw new Error("Invalid feature gate");
+    if (!Object.hasOwn(featureDefaults, key) || typeof value !== "boolean") throw new EtcdServerError("INVALID_OPTIONS", "Invalid feature gate");
   }
   const gates = { ...featureDefaults, ...overrides };
   if (gates.LeaseCheckpointPersist && !gates.LeaseCheckpoint) {
-    throw new Error("LeaseCheckpointPersist requires LeaseCheckpoint");
+    throw new EtcdServerError("INVALID_OPTIONS", "LeaseCheckpointPersist requires LeaseCheckpoint");
   }
   return gates;
 }

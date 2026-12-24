@@ -143,7 +143,7 @@ async function checkGatewayIntegers(instance) {
   assert.equal(duplicate.status, 400);
   assert.deepEqual(await post("/v3/maintenance/defragment", "{}"), {});
   await assert.rejects(instance.client.maintenance.moveLeader("123"), {
-    code: 9, message: "etcdserver: bad leader transferee",
+    status: 9, message: "etcdserver: bad leader transferee",
   });
 }
 

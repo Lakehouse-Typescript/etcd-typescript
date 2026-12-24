@@ -2,31 +2,36 @@ import * as grpc from "@grpc/grpc-js";
 import { EventEmitter, once } from "node:events";
 import * as http from "node:http";
 import * as net from "node:net";
-import { Duplex } from "node:stream";
 import * as tls from "node:tls";
 import { int64 } from "../core/bytes.js";
-import { EtcdError, RpcCode } from "../core/errors.js";
+import { EtcdError, EtcdServerError, RpcCode } from "../core/errors.js";
 import { validateRange } from "../core/mvcc.js";
-import { healthService, jsonResponse, method, services, serviceNames } from "../protocol/schema.js";
+import { healthService, method, services, serviceNames } from "../protocol/schema.js";
 import { unixAddress } from "../protocol/address.js";
 import { acceptCertificate, type CertificateRestrictions } from "../core/revocation.js";
 import type { TlsPolicy } from "../core/tls-policy.js";
 import type { RpcContext, RpcRouter, Wire } from "./rpc.js";
 import { Gateway, type GatewayAccessOptions } from "./gateway.js";
 import { attachHttp2Gateway } from "./http2-gateway.js";
-import { snapshotChunks } from "./snapshot.js";
 import { streamError, WatchStream } from "./watch.js";
 import type { GrpcObservation } from "./metrics.js";
 import { ClientReadiness } from "./readiness.js";
 import { listenTcp } from "../core/listener.js";
 import { enforceKeepalive } from "./keepalive.js";
 
+/** The certificate of the client listeners. Buffers hold the contents of PEM files. */
 export interface ClientTlsOptions extends CertificateRestrictions, TlsPolicy {
+  /** The certificate, with its chain. */
   cert: Buffer;
+  /** The private key. */
   key: Buffer;
+  /** The authorities of client certificates. Clients then need a certificate. */
   ca?: Buffer;
+  /** Refuses clients without a certificate. Always on when `ca` is set. Default: `false`. */
   requireClientCertificate?: boolean;
+  /** Signs clients in as the user that their certificate names. Default: the value of `requireClientCertificate`. */
   certificateAuth?: boolean;
+  /** The path of a file with revoked certificates. */
   crlFile?: string;
 }
 
@@ -34,10 +39,10 @@ type Surface = grpc.ServerUnaryCall<Wire, Wire> | grpc.ServerWritableStream<Wire
   grpc.ServerDuplexStream<Wire, Wire>;
 
 function contextFor(call: Surface, certificateAuth: boolean, router: RpcRouter, streaming = false): RpcContext {
-  const controller = new AbortController();
+  let controller: AbortController | undefined, ended = false;
   const requireLeader = call.metadata.get("hasleader")[0] === "true";
   let timer: NodeJS.Timeout | undefined;
-  const abort = () => { controller.abort(); if (timer) clearInterval(timer); };
+  const abort = () => { ended = true; controller?.abort(); if (timer) clearInterval(timer); };
   const events: EventEmitter = call;
   events.once("cancelled", abort);
   events.once("close", abort);
@@ -55,8 +60,15 @@ function contextFor(call: Surface, certificateAuth: boolean, router: RpcRouter, 
   }
   const token = call.metadata.get("token")[0] ?? call.metadata.get("authorization")[0];
   const name = certificateAuth ? call.getAuthContext().sslPeerCertificate?.subject?.CN : undefined;
-  return { signal: controller.signal, ...(requireLeader ? { requireLeader } : {}), ...(typeof token === "string" ? { token } : {}),
-    ...(typeof name === "string" ? { certificateName: name } : {}) };
+  return {
+    // Most calls never look at the signal, and it costs more than a small read.
+    get signal() {
+      if (!controller) { controller = new AbortController(); if (ended) controller.abort(); }
+      return controller.signal;
+    },
+    ...(requireLeader ? { requireLeader } : {}), ...(typeof token === "string" ? { token } : {}),
+    ...(typeof name === "string" ? { certificateName: name } : {}),
+  };
 }
 
 async function write(call: grpc.ServerWritableStream<Wire, Wire> | grpc.ServerDuplexStream<Wire, Wire>,
@@ -71,25 +83,8 @@ function fail(call: grpc.ServerWritableStream<Wire, Wire> | grpc.ServerDuplexStr
 }
 
 function errorCode(error: unknown): number {
+  if (error instanceof EtcdError) return error.status;
   return typeof error === "object" && error !== null && "code" in error && typeof error.code === "number" ? error.code : 2;
-}
-
-function replayConnection(socket: net.Socket, prefix: Buffer): Duplex {
-  const connection = new Duplex({
-    read() { socket.resume(); },
-    write(chunk, encoding, done) { socket.write(chunk, encoding, done); },
-    final(done) { socket.end(done); },
-    destroy(error, done) { socket.destroy(); done(error); },
-  });
-  connection.push(prefix);
-  socket.on("data", (data: Buffer) => { if (!connection.push(data)) socket.pause(); });
-  socket.once("end", () => connection.push(null));
-  socket.once("error", (error) => connection.destroy(error));
-  socket.once("close", () => connection.destroy());
-  for (const field of ["remoteAddress", "remotePort", "localAddress", "localPort"] as const) {
-    Object.defineProperty(connection, field, { get: () => socket[field] });
-  }
-  return connection;
 }
 
 function observeCall(call: Surface, router: RpcRouter, definition: grpc.MethodDefinition<object, object>): GrpcObservation {
@@ -120,6 +115,8 @@ export class GrpcServer {
   private readonly listeners: net.Server[] = [];
   private readonly sockets = new Set<net.Socket>();
   private readonly httpSockets = new Map<net.Socket, number>();
+  /** Connections that have not sent enough to tell their protocol. */
+  private readonly undecided = new Set<net.Socket>();
   private shuttingDown = false;
   private closing: Promise<void> | undefined;
 
@@ -129,12 +126,12 @@ export class GrpcServer {
     private readonly keepaliveMinTimeMs = 5000) {
     if ([keepAliveIntervalMs, keepAliveTimeoutMs].some((value) =>
       value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 2_147_483_647))) {
-      throw new Error("Invalid gRPC keepalive settings");
+      throw new EtcdServerError("INVALID_OPTIONS", "Invalid gRPC keepalive settings");
     }
     if (maxConcurrentStreams !== undefined && (!Number.isSafeInteger(maxConcurrentStreams) ||
-      maxConcurrentStreams < 0 || maxConcurrentStreams > 0xffffffff)) throw new Error("Invalid gRPC stream limit");
+      maxConcurrentStreams < 0 || maxConcurrentStreams > 0xffffffff)) throw new EtcdServerError("INVALID_OPTIONS", "Invalid gRPC stream limit");
     if (!Number.isSafeInteger(keepaliveMinTimeMs) || keepaliveMinTimeMs < 0 || keepaliveMinTimeMs > 2_147_483_647) {
-      throw new Error("Invalid gRPC keepalive minimum");
+      throw new EtcdServerError("INVALID_OPTIONS", "Invalid gRPC keepalive minimum");
     }
     this.unsubscribeHealth = router.onHealthChange((serving) => {
       for (const call of this.healthWatches) {
@@ -172,10 +169,7 @@ export class GrpcServer {
     const definitions = services();
     for (const service of serviceNames) {
       const handlers: grpc.UntypedServiceImplementation = {};
-      const wireDefinitions: Record<string, grpc.MethodDefinition<object, object>> = {};
       for (const [name, definition] of Object.entries(definitions[service])) {
-        wireDefinitions[name] = { ...definition, responseSerialize: (value: object) =>
-          definition.responseSerialize(jsonResponse(service, name, value as Wire)) };
         if (service === "Watch" && name === "Watch") {
           handlers[name] = (call: grpc.ServerDuplexStream<Wire, Wire>) => {
             const observation = observeCall(call, router, definition);
@@ -227,7 +221,7 @@ export class GrpcServer {
           };
         }
       }
-      this.addService(wireDefinitions, handlers);
+      this.addService(definitions[service], handlers);
     }
     const health = healthService();
     this.addService(health, {
@@ -367,9 +361,10 @@ export class GrpcServer {
         }
       }
     } else if (service === "Maintenance" && name === "Snapshot") {
-      const snapshot = await this.router.snapshot(context);
-      const header = this.router.header();
-      for (const chunk of snapshotChunks(snapshot, header)) await write(call, chunk, context.signal);
+      for await (const chunk of await this.router.snapshot(context)) {
+        if (call.cancelled) return;
+        await write(call, chunk, context.signal);
+      }
     } else if (service === "Election" && name === "Observe") {
       const identity = await this.router.authorize(context);
       for await (const result of this.router.coordination.observe(Buffer.from(call.request.name ?? []), identity, context.signal)) {
@@ -381,18 +376,22 @@ export class GrpcServer {
     if (!call.cancelled) call.end();
   }
 
-  async bind(addresses: readonly string[], grpcOnly = false): Promise<void> {
+  /** Listens on every address and returns them with the chosen port in place of port 0. */
+  async bind(addresses: readonly string[], grpcOnly = false): Promise<string[]> {
     if (!grpcOnly) attachHttp2Gateway(this.server, this.gateway);
     enforceKeepalive(this.server, this.keepaliveMinTimeMs || 5000, grpcOnly);
-    const bindings = new Map<string, { url: URL; socket: ReturnType<typeof unixAddress>; plain: boolean; secure: boolean }>();
+    const bindings = new Map<string, { url: URL; socket: ReturnType<typeof unixAddress>; plain: boolean; secure: boolean;
+      urls: Map<string, URL> }>();
+    const bound = new Map<string, string>();
     for (const address of addresses) {
       const socketAddress = unixAddress(address), url = new URL(address);
       const secure = socketAddress?.secure ?? url.protocol === "https:";
       if (!socketAddress && (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password ||
-        url.pathname !== "/" || url.search || url.hash)) throw new Error("Invalid client URL: " + address);
-      if (secure && !this.tls) throw new Error("Client TLS credentials are required");
+        url.pathname !== "/" || url.search || url.hash)) throw new EtcdServerError("INVALID_OPTIONS", "Invalid client URL: " + address);
+      if (secure && !this.tls) throw new EtcdServerError("INVALID_OPTIONS", "Client TLS credentials are required");
       const key = socketAddress ? "unix:" + socketAddress.path : "tcp:" + url.hostname + ":" + (url.port || (secure ? 443 : 80));
-      const binding = bindings.get(key) ?? { url, socket: socketAddress, plain: false, secure: false };
+      const binding = bindings.get(key) ?? { url, socket: socketAddress, plain: false, secure: false, urls: new Map() };
+      if (!socketAddress && url.port === "0") binding.urls.set(address, new URL(address));
       if (secure) binding.secure = true; else binding.plain = true;
       bindings.set(key, binding);
     }
@@ -416,23 +415,21 @@ export class GrpcServer {
           }) : undefined;
       const listener = !binding.plain ? secureListener! : net.createServer((socket) => {
           let prefix = Buffer.alloc(0);
+          this.undecided.add(socket);
+          socket.once("close", () => this.undecided.delete(socket));
           const inspect = (chunk: Buffer) => {
             prefix = Buffer.concat([prefix, chunk]);
-            if (secureListener && prefix[0] === 0x16) {
-              socket.pause();
-              socket.off("data", inspect);
-              secureListener.emit("connection", replayConnection(socket, prefix) as unknown as net.Socket);
-              return;
-            }
-            if (prefix.length < 4) return;
+            const secure = secureListener && prefix[0] === 0x16;
+            if (!secure && prefix.length < 4) return;
+            this.undecided.delete(socket);
             socket.pause();
             socket.off("data", inspect);
-            if (prefix.subarray(0, 4).equals(Buffer.from("PRI "))) {
-              this.injector.injectConnection(replayConnection(socket, prefix));
-            } else if (grpcOnly) {
-              socket.destroy();
-            } else {
-              socket.unshift(prefix);
+            // TLS, HTTP/2, and HTTP sessions all start with what the socket already has in its buffer.
+            socket.unshift(prefix);
+            if (secure) secureListener.emit("connection", socket);
+            else if (prefix.subarray(0, 4).equals(Buffer.from("PRI "))) route(socket, true);
+            else if (grpcOnly) socket.destroy();
+            else {
               route(socket, false);
               socket.resume();
             }
@@ -453,7 +450,12 @@ export class GrpcServer {
         if (socketAddress) listener.listen(socketAddress.path, onListening);
         else listenTcp(listener, Number(url.port || (binding.secure ? 443 : 80)), url.hostname.replace(/^\[|\]$/g, ""), this.reusePort, onListening);
       });
+      for (const [address, chosen] of binding.urls) {
+        chosen.port = String((listener.address() as net.AddressInfo).port);
+        bound.set(address, chosen.origin);
+      }
     }
+    return addresses.map((address) => bound.get(address) ?? address);
   }
 
   close(): Promise<void> {
@@ -470,6 +472,7 @@ export class GrpcServer {
       this.shuttingDown = true;
       const listeners = this.listeners.map((listener) => new Promise<void>((resolve) => listener.close(() => resolve())));
       this.http.closeIdleConnections();
+      for (const socket of this.undecided) socket.destroy();
       for (const [socket, requests] of this.httpSockets) if (!requests) socket.end();
       let timer: NodeJS.Timeout | undefined;
       try {

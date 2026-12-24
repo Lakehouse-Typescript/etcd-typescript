@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { open, rename, unlink } from "node:fs/promises";
 import type { ClientTls } from "../client/endpoint.js";
 import { int64 } from "../core/bytes.js";
 import * as http from "node:http";
@@ -10,17 +11,19 @@ import { acceptPeerCertificate, PeerHttpsAgent, peerIdentityError, peerTlsReport
 import { decodeMessage, encodeMessage } from "../protocol/schema.js";
 import { encodeBytes, readFields, wireBytes } from "../protocol/wire.js";
 import { exportEtcdSnapshot } from "../storage/export.js";
-import { importEtcdConfiguration, importEtcdSnapshot } from "../storage/import.js";
 import { membershipSnapshot } from "../storage/v2-snapshot.js";
 import { decodeRaftMessage, encodeRaftMessage, raftMessage, RaftMessageType as M, type RaftWireMessage } from "./codec.js";
 import { decodeLogEntry, encodeLogEntry, memberContext } from "./log-codec.js";
 import type { Raft } from "./node.js";
 import { listenPeer, peerGet, peerOrigin, peerRequest, peerRequestTls, peerSecure, peerUrl, type PeerTls } from "./peer.js";
-import type { AppendRequest, AppendResponse, HeartbeatRequest, Member, Operation, PeerHash, PeerTransport, ProposalResult, SnapshotRequest,
-  SnapshotResponse, VoteRequest, VoteResponse } from "./types.js";
-import { endPeer, peerTimeout, readPeerFrames, writePeer } from "./peer-io.js";
+import type { AppendRequest, AppendResponse, HeartbeatRequest, Member, Operation, OpenBackend, PeerHash, PeerTransport, ProposalResult,
+  SnapshotRequest, SnapshotResponse, VoteRequest, VoteResponse } from "./types.js";
+import { endPeer, peerTimeout, readPeerFrames, streamPeer, writePeer, type PeerBody } from "./peer-io.js";
 
 const LIMIT = 512 * 1024 * 1024;
+const SNAPSHOT_CHUNK = 1024 * 1024;
+/** How long a snapshot transfer may stand still. */
+const SNAPSHOT_TIMEOUT_MS = 60_000;
 const hex = (id: string): string => BigInt(id).toString(16);
 async function body(stream: NodeJS.ReadableStream): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -31,6 +34,28 @@ async function body(stream: NodeJS.ReadableStream): Promise<Buffer> {
     chunks.push(Buffer.from(chunk));
   }
   return Buffer.concat(chunks, size);
+}
+
+/** Reads the message at the start of a snapshot, and returns the backend after it as it arrives. */
+async function splitFrame(stream: AsyncIterable<Buffer>): Promise<{ head: Buffer; rest: AsyncIterable<Buffer> }> {
+  const iterator = stream[Symbol.asyncIterator](), chunks: Buffer[] = [];
+  let received = 0;
+  const readTo = async (size: number): Promise<Buffer> => {
+    while (received < size) {
+      const next = await iterator.next();
+      if (next.done) throw new Error("Invalid Raft snapshot frame");
+      chunks.push(next.value);
+      received += next.value.length;
+    }
+    return Buffer.concat(chunks);
+  };
+  const length = (await readTo(8)).readBigUInt64BE(0);
+  if (length > BigInt(LIMIT)) throw new Error("Invalid Raft snapshot length");
+  const end = 8 + Number(length), start = await readTo(end);
+  return { head: start.subarray(8, end), rest: (async function* () {
+    if (start.length > end) yield start.subarray(end);
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) yield next.value;
+  })() };
 }
 
 interface Exchange {
@@ -113,7 +138,10 @@ export class EtcdPeerTransport implements PeerTransport {
         if (this.stopped || this.member(member.id)?.peerUrls.join("\n") !== urls) { request.destroy(); return; }
         const message = decodeRaftMessage(data);
         if (message.type === M.Heartbeat && message.from === "0" && message.to === "0") return;
-        this.receive(message, member.id, member.peerUrls);
+        void this.receive(message, member.id, member.peerUrls).catch((error: Error) => {
+          this.log?.("peer.stream_unavailable", { memberId: member.id, error: error.message });
+          response.destroy();
+        });
       }).catch((error: Error) => {
         this.log?.("peer.stream_unavailable", { memberId: member.id, error: error.message });
         response.destroy();
@@ -155,9 +183,9 @@ export class EtcdPeerTransport implements PeerTransport {
     await this.raft.linearizeLocal();
     return this.raft.state.versions.downgrade?.enabled ?? false;
   }
-  hashKV(revision: bigint): { revision: string; hash: number; compact_revision: string; hash_revision: string } {
-    const mvcc = this.raft.state.mvcc;
-    return { revision: mvcc.revision.toString(), ...mvcc.hash(revision) };
+  async hashKV(revision: bigint): Promise<PeerHash> {
+    const mvcc = this.raft.state.mvcc, current = mvcc.revision.toString();
+    return { revision: current, ...await mvcc.hash(revision) };
   }
   async peerHash(member: Member, revision: bigint): Promise<PeerHash> {
     for (const address of member.peerUrls) {
@@ -242,8 +270,7 @@ export class EtcdPeerTransport implements PeerTransport {
       const result = await this.raft.accept({ kind: "leaseTtl", id: request.ID ?? "0" });
       const ttl = result.value as { ttl: string; granted: string };
       if (ttl.granted === "0") return { status: 404, data: Buffer.alloc(0) };
-      const keys = request.keys ? this.raft.state.mvcc.range({ key: Buffer.from([0]), range_end: Buffer.from([0]) }).kvs
-        .filter((kv) => kv.lease === request.ID).map((kv) => kv.key) : [];
+      const keys = request.keys ? this.raft.state.mvcc.leaseKeys(int64(request.ID)) : [];
       const response = encodeMessage("etcdserverpb.LeaseTimeToLiveResponse", { header: {}, ID: request.ID,
         TTL: ttl.ttl, grantedTTL: ttl.granted, keys });
       return { status: 200, data: encodeBytes(1, response) };
@@ -289,7 +316,7 @@ export class EtcdPeerTransport implements PeerTransport {
   membersJson(): string {
     return "[" + this.raft.configuration.members.map((m) => memberContext(m).toString()).join(",") + "]";
   }
-  private async postData(id: string, path: string, data: Buffer, contentType: string): Promise<void> {
+  private async postData(id: string, path: string, data: Buffer | PeerBody, contentType: string): Promise<void> {
     const urls = this.member(id)?.peerUrls ?? this.remotes.get(id);
     if (!urls?.length) throw new EtcdError(RpcCode.Unavailable, "etcdserver: peer unavailable");
     for (const address of urls) {
@@ -303,10 +330,11 @@ export class EtcdPeerTransport implements PeerTransport {
             response.resume();
             response.once("end", () => response.statusCode === 204 ? resolve() : reject(new Error("Raft peer returned " + response.statusCode)));
           });
-          request.setTimeout(path === "/raft/snapshot" ? Math.max(60_000, this.readTimeout) : this.readTimeout,
+          request.setTimeout(path === "/raft/snapshot" ? Math.max(SNAPSHOT_TIMEOUT_MS, this.readTimeout) : this.readTimeout,
             () => request.destroy(new Error("Raft peer timed out")));
           request.once("error", reject);
-          endPeer(request, data, this.writeTimeout);
+          if (Buffer.isBuffer(data)) endPeer(request, data, this.writeTimeout);
+          else void streamPeer(request, data, this.writeTimeout);
         });
         return;
       } catch (error) {
@@ -363,16 +391,26 @@ export class EtcdPeerTransport implements PeerTransport {
     return result.term;
   }
   async snapshot(member: Member, request: SnapshotRequest): Promise<SnapshotResponse> {
-    const snapshot = request.snapshot, configuration = snapshot.configuration.members;
-    const message = raftMessage({ type: M.Snap, to: member.id, from: this.id, term: request.term, snapshot: {
-      data: membershipSnapshot(snapshot.configuration, snapshot.state.versions?.cluster), index: snapshot.index, term: snapshot.term,
-      configuration: { voters: configuration.filter((m) => !m.learner).map((m) => m.id),
-        learners: configuration.filter((m) => m.learner).map((m) => m.id), votersOutgoing: [], learnersNext: [], autoLeave: false },
-    } });
-    const encoded = encodeRaftMessage(message), size = Buffer.alloc(8);
-    size.writeBigUInt64BE(BigInt(encoded.length));
-    const data = Buffer.concat([size, encoded, exportEtcdSnapshot(snapshot)]);
-    await this.postData(member.id, "/raft/snapshot", data, "application/octet-stream");
+    const head = ({ index, term, configuration }: Pick<OpenBackend, "index" | "term" | "configuration">, clusterVersion?: string): Buffer => frame(
+      raftMessage({ type: M.Snap, to: member.id, from: this.id, term: request.term, snapshot: {
+        data: membershipSnapshot(configuration, clusterVersion), index, term,
+        configuration: { voters: configuration.members.filter((m) => !m.learner).map((m) => m.id),
+          learners: configuration.members.filter((m) => m.learner).map((m) => m.id), votersOutgoing: [], learnersNext: [], autoLeave: false },
+      } }));
+    if (request.open) {
+      const backend = await request.open(), { view } = backend;
+      try {
+        const start = head(backend, backend.clusterVersion);
+        await this.postData(member.id, "/raft/snapshot", { length: start.length + view.size, async *chunks() {
+          yield start;
+          for (let offset = 0; offset < view.size; offset += SNAPSHOT_CHUNK) yield await view.read(offset, Math.min(SNAPSHOT_CHUNK, view.size - offset));
+        } }, "application/octet-stream");
+      } finally { view.close(); }
+      return { term: request.term, index: backend.index };
+    }
+    const snapshot = request.snapshot ?? request.full!();
+    await this.postData(member.id, "/raft/snapshot", Buffer.concat([head(snapshot, snapshot.state.versions?.cluster), exportEtcdSnapshot(snapshot)]),
+      "application/octet-stream");
     return { term: request.term, index: snapshot.index };
   }
   async timeoutNow(member: Member, term: number, leaderId: string): Promise<void> {
@@ -443,7 +481,25 @@ export class EtcdPeerTransport implements PeerTransport {
     return result;
   }
 
-  receive(message: RaftWireMessage, sender: string, peerUrls: string[], backend?: Buffer): void {
+  /**
+   * Writes the backend of a snapshot to a file next to the current one. Returns whether the member still needs it.
+   * The message comes first in the body, and `backend` has what follows it.
+   */
+  async receiveBackend(message: RaftWireMessage, backend: AsyncIterable<Buffer>): Promise<boolean> {
+    const { index } = message.snapshot!;
+    if (!this.raft.needsSnapshot(message.term, index)) { for await (const _ of backend) { /* The sender finishes first. */ } return false; }
+    const path = this.raft.stagedPath(index), temp = `${path}.tmp${randomBytes(4).toString("hex")}`, file = await open(temp, "wx", 0o600);
+    try {
+      try {
+        for await (const chunk of backend) await file.writeFile(chunk);
+        if (this.raft.syncFiles) await file.sync();
+      } finally { await file.close(); }
+      await rename(temp, path);
+    } catch (error) { await unlink(temp).catch(() => {}); throw error; }
+    return true;
+  }
+
+  async receive(message: RaftWireMessage, sender: string, peerUrls: string[], backend?: AsyncIterable<Buffer>): Promise<void> {
     if (message.to !== this.id || !this.member(sender) || !this.member(message.from)) throw new Error("Invalid Raft destination");
     if (peerUrls.length) this.remotes.set(sender, peerUrls.map((url) => peerOrigin(peerUrl(url))));
     const reply = (response: RaftWireMessage) => {
@@ -455,7 +511,7 @@ export class EtcdPeerTransport implements PeerTransport {
       case M.Vote: case M.PreVote: {
         const request = { term: message.term, candidateId: message.from, lastIndex: message.index, lastTerm: message.logTerm,
           transfer: message.context.equals(Buffer.from("CampaignTransfer")) };
-        const vote = message.type === M.Vote ? this.raft.receiveVote(request) : this.raft.receivePreVote(request);
+        const vote = message.type === M.Vote ? await this.raft.receiveVote(request) : this.raft.receivePreVote(request);
         reply(response(message.type === M.Vote ? M.VoteResp : M.PreVoteResp, { term: vote.term, reject: !vote.granted }));
         break;
       }
@@ -463,7 +519,7 @@ export class EtcdPeerTransport implements PeerTransport {
       case M.PreVoteResp: this.settle(`prevote:${message.from}`, message); break;
       case M.App: {
         const entries = message.entries.map((entry) => decodeLogEntry(entry));
-        const result = this.raft.receiveAppend({ term: message.term, leaderId: message.from, previousIndex: message.index,
+        const result = await this.raft.receiveAppend({ term: message.term, leaderId: message.from, previousIndex: message.index,
           previousTerm: message.logTerm, entries, commitIndex: message.commit });
         reply(response(M.AppResp, { term: result.term, reject: !result.success,
           index: result.success ? result.nextIndex - 1 : message.index, rejectHint: result.success ? 0 : Math.max(0, result.nextIndex - 1) }));
@@ -473,7 +529,7 @@ export class EtcdPeerTransport implements PeerTransport {
         this.settle(`app:${message.from}`, message);
         break;
       case M.Heartbeat: {
-        const term = this.raft.receiveHeartbeat(message.term, message.from, message.commit);
+        const term = await this.raft.receiveHeartbeat(message.term, message.from, message.commit);
         reply(response(M.HeartbeatResp, { term, context: message.context }));
         break;
       }
@@ -499,9 +555,9 @@ export class EtcdPeerTransport implements PeerTransport {
       case M.Snap: {
         const snap = message.snapshot;
         if (!snap || !backend) throw new Error("Etcd snapshot backend is missing");
-        const snapshot = { index: snap.index, term: snap.term, configuration: importEtcdConfiguration(backend, snap.configuration, snap.index),
-          state: importEtcdSnapshot(backend) };
-        const result = this.raft.receiveSnapshot({ term: message.term, leaderId: message.from, snapshot });
+        await this.receiveBackend(message, backend);
+        const result = await this.raft.receiveSnapshot({ term: message.term, leaderId: message.from,
+          snapshot: { index: snap.index, term: snap.term }, membership: snap.configuration });
         reply(response(M.AppResp, { term: result.term, index: result.index }));
         break;
       }
@@ -571,7 +627,7 @@ export class EtcdPeerListener {
         const data = (await body(request)).toString();
         const input = JSON.parse(data) as { revision?: string | number };
         const revision = int64(/"revision"\s*:\s*(-?\d+)/.exec(data)?.[1] ?? input.revision);
-        const hash = this.transport.hashKV(revision);
+        const hash = await this.transport.hashKV(revision);
         response.writeHead(200, { "content-type": "application/json" }).end(
           `{"header":{"revision":${hash.revision}},"hash":${hash.hash},"compact_revision":${hash.compact_revision},"hash_revision":${hash.hash_revision}}`);
       } catch (error) {
@@ -589,7 +645,7 @@ export class EtcdPeerListener {
         await this.transport.promote(promote[1]!, request.headers.authorization);
         response.writeHead(200, { "content-type": "application/json" }).end(this.transport.membersJson());
       } catch (error) {
-        const code = error instanceof EtcdError ? error.code : RpcCode.Unknown;
+        const code = error instanceof EtcdError ? error.status : RpcCode.Unknown;
         response.writeHead(code === RpcCode.NotFound ? 404 : code === RpcCode.FailedPrecondition ? 412 : 403)
           .end(error instanceof Error ? error.message : "Member promotion failed");
       }
@@ -612,17 +668,15 @@ export class EtcdPeerListener {
     if (request.headers["x-etcd-cluster-id"] !== hex(this.clusterId)) { response.writeHead(412).end("cluster ID mismatch"); return; }
     const from = request.headers["x-server-from"], urls = request.headers["x-peerurls"];
     if (typeof from !== "string" || !/^[0-9a-f]{1,16}$/.test(from)) throw new Error("Invalid Raft sender");
-    const bytes = await body(request);
-    let message: RaftWireMessage, backend: Buffer | undefined;
+    let message: RaftWireMessage, backend: AsyncIterable<Buffer> | undefined;
     if (path === "/raft/snapshot") {
-      if (bytes.length < 8) throw new Error("Invalid Raft snapshot frame");
-      const length = bytes.readBigUInt64BE(0);
-      if (length > BigInt(bytes.length - 8)) throw new Error("Invalid Raft snapshot length");
-      const end = 8 + Number(length);
-      message = decodeRaftMessage(bytes.subarray(8, end)); backend = bytes.subarray(end);
+      // Nothing arrives while the snapshot goes to the disk, and that can take longer than other requests.
+      request.socket.setTimeout(Math.max(SNAPSHOT_TIMEOUT_MS, this.server.timeout));
+      const { head, rest } = await splitFrame(request);
+      message = decodeRaftMessage(head); backend = rest;
       if (message.type !== M.Snap) throw new Error("Invalid Raft snapshot message");
-    } else message = decodeRaftMessage(bytes);
-    this.transport.receive(message, BigInt("0x" + from).toString(), typeof urls === "string" ? urls.split(",") : [], backend);
+    } else message = decodeRaftMessage(await body(request));
+    await this.transport.receive(message, BigInt("0x" + from).toString(), typeof urls === "string" ? urls.split(",") : [], backend);
     response.writeHead(204).end();
   }
   private transportId(): string { return this.transport.localId(); }

@@ -33,7 +33,7 @@ test("physical compaction preserves logical reads and canonical snapshots while 
   const revision = store.revision - 3n;
   store.compact(revision);
   assert.equal(store.sizeInBytes, before);
-  assert.throws(() => store.range({ key: key(0), revision: "2" }), { code: 11 });
+  assert.throws(() => store.range({ key: key(0), revision: "2" }), { status: 11 });
   const canonical = store.snapshot();
   const restored = new MvccStore();
   restored.restore(canonical);
@@ -147,7 +147,7 @@ test("lock acquisition deadlines include time spent waiting for another session"
     const owner = instance.client.mutex("/deadline-lock", first);
     const contender = instance.client.mutex("/deadline-lock", second);
     await owner.lock();
-    await assert.rejects(contender.lock({ timeoutMs: 200 }), { code: grpc.status.DEADLINE_EXCEEDED });
+    await assert.rejects(contender.lock({ timeoutMs: 200 }), { status: grpc.status.DEADLINE_EXCEEDED });
     assert.equal((await instance.client.getPrefix("/deadline-lock/")).kvs.length, 1);
     await owner.unlock();
     await contender.lock({ timeoutMs: 5000 });

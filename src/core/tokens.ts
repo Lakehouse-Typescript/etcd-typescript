@@ -3,11 +3,13 @@ import {
   type KeyObject, type SignKeyObjectInput,
 } from "node:crypto";
 import { AuthStore, SimpleTokenStore, type AuthIdentity } from "./auth.js";
-import { EtcdError, RpcCode } from "./errors.js";
+import { EtcdError, RpcCode, EtcdServerError } from "./errors.js";
 
+/** The algorithm of signed tokens. */
 export type JwtSignMethod = "HS256" | "HS384" | "HS512" | "RS256" | "RS384" | "RS512" |
   "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" | "EdDSA";
 
+/** The tokens of signed-in users: `simple` ones that this cluster remembers, or signed `jwt` ones. With `none` nobody can sign in with a password. */
 export type AuthTokenOptions =
   | { type: "simple"; ttlSeconds?: number }
   | { type: "none" }
@@ -52,28 +54,28 @@ class JwtTokenProvider implements TokenProvider {
 
   constructor(options: Extract<AuthTokenOptions, { type: "jwt" }>) {
     this.method = options.signMethod;
-    if (!methods.has(this.method)) throw new Error("auth: invalid auth signature method");
+    if (!methods.has(this.method)) throw new EtcdServerError("INVALID_OPTIONS", "auth: invalid auth signature method");
     this.ttl = options.ttlMs ?? 300_000;
-    if (!Number.isSafeInteger(this.ttl)) throw new Error("auth: invalid token lifetime");
+    if (!Number.isSafeInteger(this.ttl)) throw new EtcdServerError("INVALID_OPTIONS", "auth: invalid token lifetime");
     this.hash = this.method === "EdDSA" ? null : "sha" + this.method.slice(2);
     if (this.method.startsWith("HS")) {
-      if (!options.privateKey?.length) throw new Error("auth: missing key data");
+      if (!options.privateKey?.length) throw new EtcdServerError("INVALID_OPTIONS", "auth: missing key data");
       this.secret = Buffer.from(options.privateKey);
       return;
     }
     this.privateKey = options.privateKey?.length ? createPrivateKey(options.privateKey) : undefined;
     this.publicKey = options.publicKey?.length ? createPublicKey(options.publicKey) :
       this.privateKey ? createPublicKey(this.privateKey) : undefined;
-    if (!this.publicKey) throw new Error("auth: missing key data");
+    if (!this.publicKey) throw new EtcdServerError("INVALID_OPTIONS", "auth: missing key data");
     const expected = this.method === "EdDSA" ? "ed25519" : this.method.startsWith("ES") ? "ec" : "rsa";
     if (this.publicKey.asymmetricKeyType !== expected || this.privateKey && this.privateKey.asymmetricKeyType !== expected) {
-      throw new Error("auth: invalid key type");
+      throw new EtcdServerError("INVALID_OPTIONS", "auth: invalid key type");
     }
     if (this.privateKey && !createPublicKey(this.privateKey).export({ type: "spki", format: "der" })
-      .equals(this.publicKey.export({ type: "spki", format: "der" }))) throw new Error("auth: key mismatch");
+      .equals(this.publicKey.export({ type: "spki", format: "der" }))) throw new EtcdServerError("INVALID_OPTIONS", "auth: key mismatch");
     if (expected === "ec") {
       const curve = { ES256: "prime256v1", ES384: "secp384r1", ES512: "secp521r1" }[this.method as "ES256" | "ES384" | "ES512"];
-      if (this.publicKey.asymmetricKeyDetails?.namedCurve !== curve) throw new Error("auth: invalid key curve");
+      if (this.publicKey.asymmetricKeyDetails?.namedCurve !== curve) throw new EtcdServerError("INVALID_OPTIONS", "auth: invalid key curve");
     }
   }
 
@@ -128,6 +130,6 @@ export function tokenProvider(options: AuthTokenOptions = { type: "simple" }): T
   if (options.type === "none") return new NoTokenProvider();
   if (options.type === "jwt") return new JwtTokenProvider(options);
   const ttl = options.ttlSeconds ?? 300;
-  if (!Number.isSafeInteger(ttl) || ttl < 0 || !Number.isSafeInteger(ttl * 1000)) throw new Error("auth: invalid token lifetime");
+  if (!Number.isSafeInteger(ttl) || ttl < 0 || !Number.isSafeInteger(ttl * 1000)) throw new EtcdServerError("INVALID_OPTIONS", "auth: invalid token lifetime");
   return new SimpleTokenStore(ttl * 1000);
 }

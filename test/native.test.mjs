@@ -268,7 +268,7 @@ test("physical compaction flushes an already compacted revision", { timeout: 300
   try {
     const revision = (await instance.client.put("/compact", "value")).header.revision;
     await instance.client.compact(revision);
-    await assert.rejects(instance.client.compact(revision, true), { code: grpc.status.OUT_OF_RANGE });
+    await assert.rejects(instance.client.compact(revision, true), { status: grpc.status.OUT_OF_RANGE });
     const backend = new BoltReader(readFileSync(join(instance.directory, "data", "member", "snap", "db")));
     const compacted = backend.bucket("meta").find(({ key }) => key.toString() === "finishedCompactRev");
     assert.equal(compacted.value.readBigUInt64BE().toString(), revision);
@@ -285,7 +285,7 @@ test("zero compaction is recorded in the backend", { timeout: 30000 }, async () 
     assert.equal(compacted.value.readBigUInt64BE(), 0n);
     await assert.rejects(instance.client.txn({ success: [
       { request_range: { key: Buffer.from("/compact"), revision: "-1" } },
-    ] }), { code: grpc.status.OUT_OF_RANGE });
+    ] }), { status: grpc.status.OUT_OF_RANGE });
   } finally { await instance.close(); }
 });
 
@@ -302,7 +302,7 @@ test("the configured learner limit applies to membership changes", async () => {
     const first = await instance.client.cluster.add([peers[0]], true);
     await instance.client.cluster.add([peers[1]], true);
     await assert.rejects(instance.client.cluster.add([peers[2]], true), {
-      code: 9, message: "etcdserver: too many learner members in cluster",
+      status: 9, message: "etcdserver: too many learner members in cluster",
     });
     await instance.client.cluster.remove(first.member.ID);
     assert.equal((await instance.client.cluster.add([peers[2]], true)).member.isLearner, true);
@@ -381,11 +381,11 @@ test("configured request limits apply to writes and transactions", async () => {
     const { client } = instance;
     await client.put("/small", "value");
     await assert.rejects(client.put("/large", Buffer.alloc(600)), {
-      code: 3, message: "etcdserver: request is too large",
+      status: 3, message: "etcdserver: request is too large",
     });
     const read = { request_range: { key: Buffer.from("/small") } };
     await assert.rejects(client.rpc("KV", "Txn", { success: [read, read, read] }), {
-      code: 3, message: "etcdserver: too many operations in txn request",
+      status: 3, message: "etcdserver: too many operations in txn request",
     });
     assert.equal((await client.get("/small")).toString(), "value");
   } finally { await instance.close(); }
@@ -430,14 +430,14 @@ test("authentication enforces role ranges and refreshes tokens", { timeout: 3000
     await auth.grantPermission("app-role", { permType: "READWRITE", key: Buffer.from("/app/"), range_end: Buffer.from("/app0") });
     await auth.grantRole("app", "app-role");
     await auth.enable();
-    await assert.rejects(invalid.keepAliveOnce("123", { timeoutMs: 1500 }), (error) => error.code === 16);
+    await assert.rejects(invalid.keepAliveOnce("123", { timeoutMs: 1500 }), (error) => error.status === 16);
     await user.put("/app/key", "allowed");
     assert.equal((await user.get("/app/key")).toString(), "allowed");
-    await assert.rejects(user.put("/other/key", "denied"), (error) => error.code === 7);
-    await assert.rejects(instance.client.get("/app/key"), (error) => error.code === 3);
+    await assert.rejects(user.put("/other/key", "denied"), (error) => error.status === 7);
+    await assert.rejects(instance.client.get("/app/key"), (error) => error.status === 3);
     await root.auth.grantPermission("app-role", { permType: "READ", key: Buffer.from("/other/"), range_end: Buffer.from("/other0") });
     assert.equal(await user.get("/other/key"), undefined);
-    await assert.rejects(user.put("/other/key", "denied"), (error) => error.code === 7);
+    await assert.rejects(user.put("/other/key", "denied"), (error) => error.status === 7);
   } finally { root.close(); user.close(); invalid.close(); await instance.close(); }
 });
 
@@ -485,7 +485,7 @@ test("snapshot restores history and bumps the revision", { timeout: 20000 }, asy
     const result = await client.range({ key: Buffer.from("/key") });
     assert.equal(result.kvs[0].value.toString(), "second");
     assert.equal(BigInt(result.header.revision), BigInt(latest.header.revision) + 100n);
-    await assert.rejects(client.range({ key: Buffer.from("/key"), revision: latest.header.revision }), (error) => error.code === 11);
+    await assert.rejects(client.range({ key: Buffer.from("/key"), revision: latest.header.revision }), (error) => error.status === 11);
     const damaged = Buffer.from(snapshot);
     damaged[0] ^= 1;
     assert.throws(() => restoreSnapshot(damaged, { dataDir: join(directory, "damaged") }), /checksum/);
@@ -539,19 +539,19 @@ test("membership health includes recent Raft acknowledgements", () => {
   assert.doesNotThrow(() => raft.checkReconfiguration(change));
   const health = raft.peerHealth.get("2");
   raft.peerHealth.delete("2");
-  assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
+  assert.throws(() => raft.checkReconfiguration(change), { status: 14 });
   raft.peerHealth.set("2", health);
   raft.activeSince.delete("2");
-  assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
+  assert.throws(() => raft.checkReconfiguration(change), { status: 14 });
   raft.activeSince.set("2", now - 5500);
   raft.role = "follower";
-  assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
+  assert.throws(() => raft.checkReconfiguration(change), { status: 14 });
   raft.peerHealth.get("2").since = now - 5500;
   assert.doesNotThrow(() => raft.checkReconfiguration(change));
   raft.role = "leader";
   raft.peerHealth.clear();
   raft.lastAck.set("2", now - 3000);
-  assert.throws(() => raft.checkReconfiguration(change), { code: 14 });
+  assert.throws(() => raft.checkReconfiguration(change), { status: 14 });
   raft.recordAck({ ...members[1], peerUrls: ["http://old:2380"] });
   assert.equal(raft.lastAck.get("2"), now - 3000);
   raft.recordAck(members[1]);
@@ -619,7 +619,7 @@ for (const peerProtocol of ["etcd", "native"]) {
       await delay(1500);
       for (const index of [leader, follower]) {
         await assert.rejects(clients[index].cluster.add([allocated[6]], true), {
-          code: 14, message: "etcdserver: unhealthy cluster",
+          status: 14, message: "etcdserver: unhealthy cluster",
         });
       }
       servers[stopped] = createEtcdServer(options[stopped]);

@@ -1,5 +1,6 @@
 import type { Raft } from "../raft/node.js";
 import type { Member, PeerHash, PeerTransport } from "../raft/types.js";
+import { EtcdServerError } from "../core/errors.js";
 
 interface PeerResult { member: Member; hash?: PeerHash }
 
@@ -16,13 +17,13 @@ export class IntegrityMonitor {
     private readonly log: (event: string, fields: Record<string, unknown>) => void) {
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > 2_147_483_647 ||
       !Number.isSafeInteger(compactIntervalMs) || compactIntervalMs < 1 || compactIntervalMs > 2_147_483_647) {
-      throw new Error("Invalid integrity check interval");
+      throw new EtcdServerError("INVALID_OPTIONS", "Invalid integrity check interval");
     }
   }
 
-  private localHash(): PeerHash {
-    const mvcc = this.raft.state.mvcc;
-    return { revision: mvcc.revision.toString(), ...mvcc.hash() };
+  private async localHash(): Promise<PeerHash> {
+    const mvcc = this.raft.state.mvcc, revision = mvcc.revision.toString();
+    return { revision, ...await mvcc.hash() };
   }
 
   private async peers(revision: bigint): Promise<PeerResult[]> {
@@ -34,10 +35,10 @@ export class IntegrityMonitor {
 
   async checkInitial(): Promise<void> {
     if (!this.initial || !this.raft.initialized) return;
-    const local = this.localHash();
+    const local = await this.localHash();
     for (const { hash } of await this.peers(BigInt(local.hash_revision))) {
       if (hash && hash.compact_revision === local.compact_revision && hash.hash !== local.hash) {
-        throw new Error(this.raft.id === "0" ? "found data inconsistency with peers" :
+        throw new EtcdServerError("INVALID_DATA_DIR", this.raft.id === "0" ? "found data inconsistency with peers" :
           BigInt(this.raft.id).toString(16).padStart(16, "0") + " found data inconsistency with peers");
       }
     }
@@ -57,9 +58,9 @@ export class IntegrityMonitor {
     if (this.stopped || this.checking || !this.raft.isLeader) return;
     this.checking = true;
     try {
-      const before = this.localHash(), peers = await this.peers(BigInt(before.hash_revision));
+      const before = await this.localHash(), peers = await this.peers(BigInt(before.hash_revision));
       await this.raft.linearizeLocal();
-      const after = this.localHash();
+      const after = await this.localHash();
       if (before.revision === after.revision && before.compact_revision === after.compact_revision && before.hash !== after.hash) {
         await this.alarm(this.raft.id);
         return;

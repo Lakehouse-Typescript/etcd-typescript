@@ -2,16 +2,20 @@ import { readFileSync } from "node:fs";
 import { X509Certificate } from "node:crypto";
 import { isIP } from "node:net";
 import { checkServerIdentity, type PeerCertificate, type TLSSocket } from "node:tls";
+import { EtcdServerError } from "./errors.js";
 
 interface DerValue { tag: number; start: number; end: number }
+/** Limits which certificates are accepted. Use one of the two. */
 export interface CertificateRestrictions {
+  /** The common names that are accepted. */
   allowedCommonNames?: readonly string[];
+  /** The host names that are accepted. */
   allowedHostnames?: readonly string[];
 }
 
 export function validateCertificateRestrictions(options?: CertificateRestrictions): void {
   if (options?.allowedCommonNames?.length && options.allowedHostnames?.length) {
-    throw new Error("Certificate common names and hostnames are mutually exclusive");
+    throw new EtcdServerError("INVALID_OPTIONS", "Certificate common names and hostnames are mutually exclusive");
   }
 }
 

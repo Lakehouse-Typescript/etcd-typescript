@@ -1,10 +1,18 @@
+import { createHash } from "node:crypto";
+import type { BoltView } from "../storage/bolt-db.js";
 import type { Wire } from "./rpc.js";
 
-export function* snapshotChunks(snapshot: Buffer, header: Wire): Generator<Wire> {
-  const size = snapshot.length - 32;
-  for (let offset = 0; offset < size; offset += 1024 * 1024) {
-    const end = Math.min(size, offset + 1024 * 1024);
-    yield { header, blob: snapshot.subarray(offset, end), remaining_bytes: String(size - end), version: "3.7.0" };
-  }
-  yield { blob: snapshot.subarray(size), remaining_bytes: "0", version: "3.7.0" };
+const CHUNK_BYTES = 1024 * 1024;
+
+/** The messages of a snapshot: the backend file in parts, and then its SHA-256 checksum. */
+export async function* snapshotChunks(view: BoltView, header: Wire): AsyncGenerator<Wire> {
+  try {
+    const { size } = view, checksum = createHash("sha256");
+    for (let offset = 0; offset < size; offset += CHUNK_BYTES) {
+      const blob = await view.read(offset, Math.min(CHUNK_BYTES, size - offset));
+      checksum.update(blob);
+      yield { header, blob, remaining_bytes: String(size - offset - blob.length), version: "3.7.0" };
+    }
+    yield { blob: checksum.digest(), remaining_bytes: "0", version: "3.7.0" };
+  } finally { view.close(); }
 }

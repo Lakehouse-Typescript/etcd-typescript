@@ -24,7 +24,7 @@ async function checkLeaseListings(instance) {
   const ids = async (c) => (await c.listLeases()).leases.map((lease) => lease.ID).sort();
   try {
     assert.deepEqual(await ids(root), ["101", "102", "103"]);
-    await assert.rejects(ids(reader), { code: grpc.status.PERMISSION_DENIED });
+    await assert.rejects(ids(reader), { status: grpc.status.PERMISSION_DENIED });
     await root.delete("/private");
     assert.deepEqual(await ids(reader), ["101", "102", "103"]);
     await root.revokeLease("102");

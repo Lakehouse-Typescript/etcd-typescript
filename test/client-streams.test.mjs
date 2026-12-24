@@ -131,7 +131,7 @@ for (const [name, start, skip] of [
       const put = await instance.client.put("/deadline", "value");
       const watch = instance.client.watch("/deadline", { startRevision: put.header.revision, timeoutMs: 1500 });
       assert.equal((await watch.next()).value.events[0].kv.value.toString(), "value");
-      await assert.rejects(watch.next(), { code: RpcCode.DeadlineExceeded });
+      await assert.rejects(watch.next(), { status: RpcCode.DeadlineExceeded });
     } finally { await instance.close(); }
   });
 }
@@ -141,6 +141,6 @@ test("watch deadlines include connection retries", { timeout: 10000 }, async () 
   const client = new EtcdClient({ endpoints: [url(port)] });
   try {
     const watch = client.watch("/deadline", { timeoutMs: 200 });
-    await assert.rejects(watch.next(), (error) => error instanceof EtcdError && error.code === RpcCode.DeadlineExceeded);
+    await assert.rejects(watch.next(), (error) => error instanceof EtcdError && error.status === RpcCode.DeadlineExceeded);
   } finally { client.close(); }
 });

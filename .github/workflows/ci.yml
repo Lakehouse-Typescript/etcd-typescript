@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.x, 24.x]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build:native
+      - run: npm test
+      - run: npm run check:protocol
+
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ETCD_VERSION: v3.7.0
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+      - name: Download etcd
+        run: |
+          base="https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION"
+          file="etcd-$ETCD_VERSION-linux-amd64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$file"
+          curl -fsSL "$base/SHA256SUMS" | grep " $file\$" | sha256sum --check
+          mkdir etcd && tar -xzf "$file" -C etcd --strip-components=1
+          echo "ETCD_REFERENCE_BINARY=$RUNNER_TEMP/etcd/etcd" >> "$GITHUB_ENV"
+          echo "ETCDCTL_REFERENCE_BINARY=$RUNNER_TEMP/etcd/etcdctl" >> "$GITHUB_ENV"
+          echo "ETCDUTL_REFERENCE_BINARY=$RUNNER_TEMP/etcd/etcdutl" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run build:native
+      - run: npm run test:reference
+      - run: npm run test:cluster-regressions
