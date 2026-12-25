@@ -3,7 +3,7 @@ import { defaultTextMapGetter, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, ty
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-grpc";
 import { defaultResource, resourceFromAttributes } from "@opentelemetry/resources";
-import { BasicTracerProvider, BatchSpanProcessor, ParentBasedSampler, TraceIdRatioBasedSampler } from "@opentelemetry/sdk-trace-base";
+import { TracerProvider, BatchSpanProcessor, ParentBasedSampler, TraceIdRatioBasedSampler } from "@opentelemetry/sdk-trace";
 import { EtcdError, EtcdServerError } from "../core/errors.js";
 import type { DistributedTracingOptions, TraceEngine, TraceScope } from "./tracing.js";
 
@@ -17,9 +17,9 @@ export function createTraceEngine(options: DistributedTracingOptions): TraceEngi
   const resource = defaultResource().merge(resourceFromAttributes({ "service.name": options.serviceName ?? "etcd",
     ...(options.instanceId ? { "service.instance.id": options.instanceId } : {}) }));
   const exporter = new OTLPTraceExporter({ url: endpoint.origin });
-  const provider = new BasicTracerProvider({ resource,
+  const provider = new TracerProvider({ resource,
     sampler: new ParentBasedSampler({ root: new TraceIdRatioBasedSampler((options.samplingRatePerMillion ?? 0) / 1_000_000) }),
-    spanProcessors: [new BatchSpanProcessor(exporter)] });
+    spanProcessors: [new BatchSpanProcessor({ exporter })] });
   const tracer = provider.getTracer("go.etcd.io/etcd");
   const context = new AsyncLocalStorage<Context>();
   const propagator = new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] });

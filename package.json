@@ -1,7 +1,16 @@
 {
   "name": "etcd-typescript",
   "version": "0.1.0",
-  "description": "An etcd v3 compatible server and gRPC client for Node.js.",
+  "description": "Run an etcd v3 cluster or connect to one with a TypeScript gRPC client.",
+  "keywords": [
+    "etcd",
+    "grpc",
+    "key-value",
+    "typescript",
+    "etcd-client",
+    "raft",
+    "key-value-store"
+  ],
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -9,13 +18,12 @@
   },
   "files": [
     "dist/",
-    "src/",
-    "scripts/",
+    "!dist/**/*.map",
+    "scripts/install-native.mjs",
     "upstream/",
     "bin/",
     "proto/",
     "docs/",
-    "test/",
     "native/",
     "binding.gyp",
     "README.md",
@@ -48,7 +56,7 @@
     "test:upstream": "npm run build && node scripts/test-upstream.mjs",
     "test:upstream:cluster": "npm run build && node scripts/test-upstream.mjs cluster",
     "test:upstream:recovery": "npm run build && node scripts/test-upstream.mjs recovery",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false",
     "test:upstream:operations": "npm run build && node scripts/test-upstream.mjs operations",
     "test:upstream:upgrade": "npm run build && node scripts/test-upstream.mjs upgrade",
     "test:previous": "npm run build && node scripts/test-previous.mjs"
@@ -61,11 +69,11 @@
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.1",
-    "@opentelemetry/api": "^1.9.0",
-    "@opentelemetry/core": "^2.8.0",
-    "@opentelemetry/exporter-trace-otlp-grpc": "^0.219.0",
-    "@opentelemetry/resources": "^2.8.0",
-    "@opentelemetry/sdk-trace-base": "^2.8.0",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/core": "^3.1.2",
+    "@opentelemetry/exporter-trace-otlp-grpc": "^0.302.0",
+    "@opentelemetry/resources": "^3.1.2",
+    "@opentelemetry/sdk-trace": "^3.1.2",
     "bcryptjs": "^3.0.3",
     "yaml": "^2.8.1"
   },
@@ -76,7 +84,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/etcd-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/etcd-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/etcd-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/etcd-typescript/issues"
   }

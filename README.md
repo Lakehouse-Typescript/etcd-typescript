@@ -1,5 +1,7 @@
 # etcd-typescript
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 A TypeScript etcd client and clustered server for Node.js, targeting etcd v3.7.0. The client uses native gRPC. The server uses etcd's Raft transport, WAL and backend formats for interoperability with upstream members and tools.
 
 ## Install
@@ -80,3 +82,6 @@ With port 0 the system picks a free port, and `server.clientUrls` holds the resu
 - [Protocol and storage compatibility](docs/compatibility.md)
 
 The protocol definitions come from [etcd v3.7.0](https://github.com/etcd-io/etcd/tree/v3.7.0/api) and are distributed under the Apache License 2.0.
+
+[lh-pkg]: https://www.npmjs.com/package/etcd-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
