@@ -85,3 +85,30 @@ The protocol definitions come from [etcd v3.7.0](https://github.com/etcd-io/etcd
 
 [lh-pkg]: https://www.npmjs.com/package/etcd-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
+
+## Page a prefix at one revision
+
+Use the first response's revision for all subsequent pages. Appending a zero
+byte to the last key advances past that exact key while retaining longer keys
+that share its prefix.
+
+```ts
+import { prefixEnd, type EtcdClient } from "etcd-typescript";
+
+async function* readPrefix(client: EtcdClient, prefix: Buffer) {
+  const options = { rangeEnd: prefixEnd(prefix), sortOrder: "ASCEND", limit: 100 } as const;
+  let page = await client.range(prefix, options);
+  const revision = page.header.revision;
+  for (;;) {
+    yield* page.kvs;
+    if (!page.more) return;
+    const last = page.kvs.at(-1);
+    if (!last) throw new Error("Expected a key before the next page");
+    const next = Buffer.concat([last.key, Buffer.of(0)]);
+    page = await client.range(next, { ...options, revision });
+  }
+}
+```
+
+For example, pass `Buffer.from("/jobs/")` as the prefix. If compaction removes
+the saved revision, restart the scan with a fresh snapshot.
