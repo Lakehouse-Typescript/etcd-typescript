@@ -27,7 +27,6 @@
     "native/",
     "binding.gyp",
     "README.md",
-    "CHANGELOG.md",
     "NOTICE",
     "LICENSE"
   ],
