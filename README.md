@@ -112,3 +112,29 @@ async function* readPrefix(client: EtcdClient, prefix: Buffer) {
 
 For example, pass `Buffer.from("/jobs/")` as the prefix. If compaction removes
 the saved revision, restart the scan with a fresh snapshot.
+
+## Recover a compacted watch
+
+Capture the prefix and its revision together. Replace the local snapshot on
+each restart, including removals, then watch from the next revision. An
+expired revision requires a fresh snapshot. Other errors go back to the caller.
+
+```ts
+import { CompactedError, type EtcdClient } from "etcd-typescript";
+
+async function* follow(client: EtcdClient, prefix: string, signal: AbortSignal) {
+  for (;;) {
+    const snapshot = await client.range(prefix, { prefix: true, signal });
+    yield { kind: "snapshot", entries: snapshot.kvs } as const;
+    try {
+      const startRevision = BigInt(snapshot.header.revision) + 1n;
+      for await (const change of client.watch(prefix, { prefix: true, startRevision, signal })) {
+        yield { kind: "change", change } as const;
+      }
+      return;
+    } catch (error) {
+      if (!(error instanceof CompactedError)) throw error;
+    }
+  }
+}
+```
