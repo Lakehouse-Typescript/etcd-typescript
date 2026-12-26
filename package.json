@@ -41,7 +41,9 @@
     }
   },
   "bin": {
-    "etcd-ts": "bin/etcd-ts.js"
+    "etcd": "bin/etcd-ts.js",
+    "etcd-ts": "bin/etcd-ts.js",
+    "etcd-typescript": "bin/etcd-ts.js"
   },
   "scripts": {
     "install": "node scripts/install-native.mjs",

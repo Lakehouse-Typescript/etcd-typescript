@@ -10,7 +10,12 @@ import { booleanValue, configFileArguments, environmentArguments, type OptionTyp
 import { resolveBootstrap, type DiscoveryOptions } from "./bootstrap.js";
 import { serverLogger } from "./logging.js";
 
-const help = "etcd-ts [serve|restore] [options]\n\n" +
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === "etcd-ts" || invokedName === "etcd-typescript"
+  ? invokedName
+  : "etcd";
+
+const help = `Usage: ${cliName} [serve|restore] [options]\n\n` +
   "  --config-file PATH               Read server settings from YAML\n" +
   "  --name NAME                     Member name (default: default)\n" +
   "  --data-dir PATH                 Member data directory\n" +
@@ -294,7 +299,15 @@ function normalizeArguments(args: string[]): string[] {
 }
 
 function parseOptions(args: string[]) {
-  return parseArgs({ args, allowPositionals: true, allowNegative: true, tokens: true, options: cliOptions });
+  try {
+    return parseArgs({ args, allowPositionals: true, allowNegative: true, tokens: true, options: cliOptions });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+      const message = error.message.split(". To specify a positional argument")[0];
+      throw new Error(`${cliName}: ${message}\nRun ${cliName} --help for usage.`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 export async function main(args = process.argv.slice(2), onReady?: () => void): Promise<void> {

@@ -8,6 +8,8 @@ A TypeScript etcd client and clustered server for Node.js, targeting etcd v3.7.0
 
 ## Install
 
+The installed command is `etcd`. Its aliases are `etcd-ts` and `etcd-typescript`.
+
 ~~~sh
 npm install etcd-typescript
 ~~~
@@ -29,10 +31,10 @@ npm test
 ## Run a member
 
 ~~~sh
-npx etcd-ts --data-dir ./data/default
+npx etcd --data-dir ./data/default
 ~~~
 
-The client endpoint is `http://127.0.0.1:2379` and the peer endpoint is `http://127.0.0.1:2380`. Run `npx etcd-ts --help` for options.
+The client endpoint is `http://127.0.0.1:2379` and the peer endpoint is `http://127.0.0.1:2380`. Run `npx etcd --help` for options.
 
 ## Use the client
 

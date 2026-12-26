@@ -250,7 +250,7 @@ The server accepts the v3.7 feature gates through `--feature-gates` or the embed
 Node.js keeps memory for short-lived objects, which adds up under constant load. A smaller young generation lowers the memory of a member without a measurable cost in speed: with 20,000 keys under load it went from about 420 MB to 240 MB.
 
 ~~~sh
-NODE_OPTIONS=--max-semi-space-size=4 npx etcd-ts --data-dir ./data/default
+NODE_OPTIONS=--max-semi-space-size=4 npx etcd --data-dir ./data/default
 ~~~
 
 WAL and backend writes use filesystem synchronization by default. `--memory-mlock` keeps backend pages resident when the operating system permits locking. Set `--unsafe-no-fsync` to skip synchronization for disposable workloads.
