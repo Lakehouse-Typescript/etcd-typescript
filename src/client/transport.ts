@@ -59,7 +59,7 @@ export class GrpcTransport {
   private token: string | undefined;
   /** The sign-ins that are under way, one for each endpoint at most. */
   private readonly logins = new Map<grpc.Client, Promise<string>>();
-  private closed = false;
+  private readonly shutdown = new AbortController();
 
   constructor(private readonly options: ClientOptions) {
     if (!options.endpoints.length) throw new EtcdError(RpcCode.InvalidArgument, "At least one etcd endpoint is required");
@@ -82,11 +82,11 @@ export class GrpcTransport {
 
   private async ready(deadline: number, signal?: AbortSignal): Promise<grpc.Client> {
     const started = Date.now();
-    if (this.closed) throw new EtcdError(RpcCode.Unavailable, "etcd client is closed");
+    if (this.isClosed) throw new EtcdError(RpcCode.Unavailable, "etcd client is closed");
     let last: Error | undefined;
     let offset = 0;
     while (Date.now() < deadline) {
-      if (this.closed) throw new EtcdError(RpcCode.Unavailable, "etcd client is closed");
+      if (this.isClosed) throw new EtcdError(RpcCode.Unavailable, "etcd client is closed");
       if (signal?.aborted) throw etcdError(undefined, signal);
       const index = (this.current + offset++) % this.clients.length;
       const client = this.clients[index]!;
@@ -145,7 +145,7 @@ export class GrpcTransport {
       login = this.dispatch<{ token: string }>(client, "Auth", "Authenticate", {
         name: this.options.username, password: this.options.password,
       }, undefined, Date.now() + this.timeoutMs).then(({ token }) => {
-        if (!this.closed) this.token = token;
+        if (!this.isClosed) this.token = token;
         return token;
       }).finally(() => { this.logins.delete(client); });
       this.logins.set(client, login);
@@ -206,10 +206,12 @@ export class GrpcTransport {
   rotate(failed: grpc.Client | undefined): void {
     if (failed === undefined || this.clients[this.current] === failed) this.current = (this.current + 1) % this.clients.length;
   }
-  get isClosed(): boolean { return this.closed; }
+  get isClosed(): boolean { return this.shutdown.signal.aborted; }
+  /** Stop background work even when gRPC keeps an existing channel alive. */
+  get closeSignal(): AbortSignal { return this.shutdown.signal; }
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.isClosed) return;
+    this.shutdown.abort();
     this.token = undefined;
     for (const client of this.clients) client.close();
   }

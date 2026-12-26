@@ -347,28 +347,34 @@ export class EtcdClient {
   watch<Format extends ValueFormat>(key: Key, options: WatchOptions & FormatOption<Format>): AsyncGenerator<WatchResponse<EventOf<Format>>>;
   async *watch(key: Key, options: WatchOptions & Partial<FormatOption<ValueFormat>> = {}): AsyncGenerator<WatchResponse<unknown>> {
     const { as: format, ...rest } = options;
-    if (format === undefined) return yield* this.watchBytes(key, rest);
+    const closed = this.transport.closeSignal;
+    const signal = AbortSignal.any(rest.signal ? [closed, rest.signal] : [closed]);
+    const responses = this.watchBytes(key, { ...rest, signal });
+    if (format === undefined) return yield* responses;
     checkFormat(format);
-    for await (const response of this.watchBytes(key, rest)) {
+    for await (const response of responses) {
       const events: unknown[] = [];
       let failure: { error: unknown } | undefined;
       for (const event of response.events ?? []) {
         try { events.push(await decodeEvent(event, format)); } catch (error) { failure = { error }; break; }
+        if (signal.aborted) break;
       }
+      if (signal.aborted) return;
       // The changes before an invalid value are delivered first, so that a caller can continue after it without a gap.
       if (events.length || !failure) yield { ...response, events };
       if (failure) throw failure.error;
     }
   }
 
-  private async *watchBytes(key: Key, options: WatchOptions): AsyncGenerator<WatchResponse> {
+  private async *watchBytes(key: Key, options: WatchOptions & { signal: AbortSignal }): AsyncGenerator<WatchResponse> {
+    const { signal } = options;
     const start = bytes(key);
     const end = options.prefix ? prefixEnd(start) : options.rangeEnd === undefined ? undefined : bytes(options.rangeEnd);
     const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
     const deadlineError = () => new EtcdError(RpcCode.DeadlineExceeded, "Watch deadline exceeded");
     let next = int64(options.startRevision);
     let backoff = 100;
-    while (!this.transport.isClosed && !options.signal?.aborted) {
+    while (!signal.aborted) {
       const remaining = deadline === undefined ? undefined : deadline - Date.now();
       if (remaining !== undefined && remaining <= 0) throw deadlineError();
       let stream: import("@grpc/grpc-js").ClientDuplexStream<object, object> | undefined;
@@ -378,21 +384,22 @@ export class EtcdClient {
         const connection = await this.transport.stream("Watch", "Watch", {
           ...options, ...(remaining === undefined ? {} : { timeoutMs: remaining }),
         });
+        if (signal.aborted) return;
         const { client, definition, metadata } = connection;
         endpoint = client; token = connection.token;
         const active = client.makeBidiStreamRequest(definition.path, definition.requestSerialize, definition.responseDeserialize,
           metadata, deadline === undefined ? {} : { deadline });
         stream = active;
         const abort = () => active.cancel();
-        options.signal?.addEventListener("abort", abort, { once: true });
+        signal.addEventListener("abort", abort, { once: true });
         try {
-          if (options.signal?.aborted) return;
           const filters = [...(options.filterPut ? ["NOPUT"] : []), ...(options.filterDelete ? ["NODELETE"] : [])];
           active.write({ create_request: {
             key: start, ...(end ? { range_end: end } : {}), start_revision: next.toString(),
             prev_kv: options.previous ?? false, progress_notify: options.progress ?? false, filters, fragment: true,
           } });
           for await (const raw of active) {
+            if (signal.aborted) return;
             if (deadline !== undefined && Date.now() >= deadline) throw deadlineError();
             const response = raw as WatchResponse;
             if (response.canceled) {
@@ -421,10 +428,10 @@ export class EtcdClient {
             }
           }
         } finally {
-          options.signal?.removeEventListener("abort", abort);
+          signal.removeEventListener("abort", abort);
         }
       } catch (cause) {
-        if (options.signal?.aborted || this.transport.isClosed) return;
+        if (signal.aborted) return;
         const fromStream = !(cause instanceof EtcdError), error = etcdError(cause);
         const status = error instanceof EtcdError ? error.status : undefined;
         if (deadline !== undefined && (Date.now() >= deadline || status === RpcCode.DeadlineExceeded)) throw deadlineError();
@@ -434,10 +441,10 @@ export class EtcdClient {
         if (!this.transport.tokenRejected(message, token) &&
           (status === undefined ? error instanceof Error && "code" in error : !interrupted)) throw error;
       } finally { stream?.cancel(); }
-      if (options.signal?.aborted || this.transport.isClosed) return;
+      if (signal.aborted) return;
       this.transport.rotate(endpoint);
       const pause = deadline === undefined ? backoff : Math.min(backoff, Math.max(0, deadline - Date.now()));
-      try { await delay(pause, undefined, options.signal ? { signal: options.signal } : {}); }
+      try { await delay(pause, undefined, { signal }); }
       catch { return; }
       backoff = Math.min(backoff * 2, 5000);
     }

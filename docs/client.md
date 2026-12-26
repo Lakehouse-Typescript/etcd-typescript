@@ -111,7 +111,7 @@ for await (const response of client.watch("/app/", {
 }
 ~~~
 
-Watches resume from the last delivered revision when an endpoint becomes unavailable. A compacted starting revision raises `CompactedError`, which includes the compacted revision. Abort the signal to stop a watch.
+Watches resume from the last delivered revision when an endpoint becomes unavailable. A compacted starting revision raises `CompactedError`, which includes the compacted revision. Abort the signal to stop one watch. Calling `client.close()` ends all watches on that client. A pending `next()` finishes with `done: true`.
 
 ~~~ts
 const session = await client.session(30);

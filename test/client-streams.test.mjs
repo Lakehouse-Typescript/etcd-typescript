@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import test from "node:test";
 import { CompactedError, EtcdClient, EtcdError, RpcCode } from "../dist/index.js";
-import { native, ports, reference, url } from "./support.mjs";
+import { native, ports, reference, retry, url } from "./support.mjs";
 
 async function nextResponse(iterator) {
   const result = await iterator.next();
@@ -125,6 +125,35 @@ for (const [name, start, skip] of [
     }
   });
 
+  test(`closing a client ends idle and paused watches on ${name}`, { timeout: 15000, skip }, async () => {
+    const instance = await start();
+    const client = new EtcdClient({ endpoints: [instance.endpoint] });
+    const controller = new AbortController();
+    try {
+      const { header } = await instance.client.put("/close", "first");
+      const options = { startRevision: header.revision, timeoutMs: 5000 };
+      const idle = client.watch("/close", options);
+      const paused = client.watch("/close", { ...options, as: "text", signal: controller.signal });
+      assert.equal((await nextResponse(idle)).events[0].kv.value.toString(), "first");
+      assert.equal((await nextResponse(paused)).events[0].kv.value, "first");
+      const waiting = idle.next();
+      client.close();
+      client.close();
+      await instance.client.put("/close", "after close");
+      assert.equal((await waiting).done, true);
+      assert.equal((await paused.next()).done, true);
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+      if (start === native) {
+        await retry(async () => {
+          const metrics = await (await fetch(instance.endpoint + "/metrics")).text();
+          assert.match(metrics, /etcd_debugging_mvcc_watch_stream_total 0\n/);
+          assert.match(metrics, /etcd_debugging_mvcc_watcher_total 0\n/);
+        }, 3000);
+      }
+    } finally { controller.abort(); client.close(); await instance.close(); }
+  });
+
   test(`watch deadlines close active streams on ${name}`, { timeout: 15000, skip }, async () => {
     const instance = await start();
     try {
@@ -135,6 +164,23 @@ for (const [name, start, skip] of [
     } finally { await instance.close(); }
   });
 }
+
+test("closing during async watch decoding discards the in-flight result", { timeout: 10000 }, async () => {
+  const instance = await native();
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  try {
+    const { header } = await instance.client.put("/decode", "1");
+    const watch = instance.client.watch("/decode", {
+      startRevision: header.revision,
+      as: async (value) => { started.resolve(); await release.promise; return value; },
+    });
+    const waiting = watch.next();
+    await started.promise;
+    instance.client.close();
+    release.resolve();
+    assert.equal((await waiting).done, true);
+  } finally { release.resolve(); await instance.close(); }
+});
 
 test("watch deadlines include connection retries", { timeout: 10000 }, async () => {
   const [port] = await ports(1);
