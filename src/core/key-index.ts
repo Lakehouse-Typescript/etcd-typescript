@@ -26,7 +26,14 @@ export interface KeyItem {
   chunk: Chunk;
 }
 
-interface Chunk { items: KeyItem[]; live: number }
+interface Chunk {
+  items: KeyItem[];
+  live: number;
+  /** The last revision that added or removed a live key. Value updates do not change the count. */
+  liveSince: number;
+  /** Reuse one older count while a reader pages through the same revision. */
+  historical?: { revision: number; count: number };
+}
 interface Position { chunk: number; item: number }
 
 const MAX_CHUNK = 512;
@@ -78,12 +85,13 @@ export class KeyIndex {
     if (at === this.chunks.length) {
       const last = this.chunks[at - 1];
       if (last && last.items.length < MAX_CHUNK) { at--; item = last.items.length; }
-      else this.chunks.push({ items: [], live: 0 });
+      else this.chunks.push({ items: [], live: 0, liveSince: 0 });
     }
     const chunk = this.chunks[at]!, added: KeyItem = { id, versions: [], stale: 0, live: false, chunk };
     if (item === chunk.items.length) chunk.items.push(added); else chunk.items.splice(item, 0, added);
     if (chunk.items.length > MAX_CHUNK) {
-      const right: Chunk = { items: chunk.items.splice(MAX_CHUNK / 2), live: 0 };
+      const right: Chunk = { items: chunk.items.splice(MAX_CHUNK / 2), live: 0, liveSince: chunk.liveSince };
+      delete chunk.historical;
       for (const moved of right.items) { moved.chunk = right; if (moved.live) right.live++; }
       chunk.live -= right.live;
       this.chunks.splice(at + 1, 0, right);
@@ -94,6 +102,8 @@ export class KeyIndex {
   setLive(item: KeyItem, live: boolean): void {
     if (item.live === live) return;
     item.live = live;
+    const latest = item.versions[item.versions.length - 1];
+    if (latest) item.chunk.liveSince = latest.main;
     item.chunk.live += live ? 1 : -1;
     this.live += live ? 1 : -1;
   }
@@ -106,16 +116,27 @@ export class KeyIndex {
     if (!item.chunk.items.length) this.chunks.splice(at.chunk, 1);
   }
 
-  /** Counts the existing keys from `start` up to `end`, or up to the last key. */
-  count(start: string, end?: string): number {
+  /** Counts keys at a revision (zero for the latest), before filters and limits. */
+  count(start: string, end?: string, revision = 0): number {
     if (end !== undefined && end <= start) return 0;
     const from = this.position(start), to = end === undefined ? { chunk: this.chunks.length, item: 0 } : this.position(end);
     let count = 0;
     for (let i = from.chunk; i <= to.chunk && i < this.chunks.length; i++) {
-      const { items, live } = this.chunks[i]!;
+      const chunk = this.chunks[i]!, { items } = chunk;
       const first = i === from.chunk ? from.item : 0, last = i === to.chunk ? to.item : items.length;
-      if (first === 0 && last === items.length) { count += live; continue; }
-      for (let j = first; j < last; j++) if (items[j]!.live) count++;
+      const whole = first === 0 && last === items.length;
+      if (!revision || revision >= chunk.liveSince) {
+        if (whole) count += chunk.live;
+        else for (let j = first; j < last; j++) if (items[j]!.live) count++;
+      } else if (whole && chunk.historical?.revision === revision) {
+        count += chunk.historical.count;
+      } else {
+        let visible = 0;
+        for (let j = first; j < last; j++) if (visibleAt(items[j]!, revision)) visible++;
+        // Later writes cannot change a past count. Only splitting moves keys between chunks.
+        if (whole) chunk.historical = { revision, count: visible };
+        count += visible;
+      }
     }
     return count;
   }

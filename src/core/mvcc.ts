@@ -230,18 +230,17 @@ class View {
     };
     const end = request.range_end;
     let kvs: KeyValue[], count: number, more: boolean;
-    if (end?.length && !this.staged.size && (revision <= 0 || revision === this.revision) &&
-      (request.count_only || target === "KEY")) {
+    if (end?.length && !this.staged.size && (request.count_only || target === "KEY")) {
       // Count before filtering, as in the general path. A filtered page needs one extra match to know if more exist.
       const start = keyId(request.key), stop = end.length === 1 && end[0] === 0 ? undefined : keyId(end);
-      count = this.index.count(start, stop);
+      const at = revision > 0 && revision < this.revision ? revision : 0;
+      count = this.index.count(start, stop, at);
       kvs = [];
       if (!request.count_only && count) {
         const wanted = limit > 0 ? Math.min(limit + (filtered ? 1 : 0), count) : count;
         const visit = (item: KeyItem) => {
-          if (!item.live) return true;
-          const kv = item.versions[item.versions.length - 1]!.kv;
-          if (!filtered || matchesRevision(kv)) kvs.push(kv);
+          const kv = at ? visibleAt(item, at)?.kv : item.live ? item.versions[item.versions.length - 1]!.kv : undefined;
+          if (kv && (!filtered || matchesRevision(kv))) kvs.push(kv);
           return kvs.length < wanted;
         };
         if (order === "DESCEND") this.index.scanReverse(start, stop, visit);

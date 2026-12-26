@@ -206,6 +206,19 @@ test("range ordering, filters, counts and limits", () => pair(async (a, b) => {
     { keys_only: true, limit: "2" },
   ];
   for (const request of requests) await same(a, b, (c) => c.getPrefix("/", request));
+
+  const revision = (await a.range("/a")).header.revision;
+  for (const client of [a, b]) {
+    await client.delete("/b");
+    await client.put("/c", "changed");
+    await client.put("/d", "new");
+  }
+  for (const request of [
+    { sort_order: "ASCEND", limit: "2" },
+    { sort_order: "DESCEND", limit: "1", max_mod_revision: "3" },
+    { keys_only: true, min_create_revision: "3", limit: "2" },
+    { count_only: true, max_mod_revision: "3", limit: "1" },
+  ]) await same(a, b, (c) => c.getPrefix("/", { ...request, revision }));
 }));
 
 test("range streams match upstream chunk boundaries and final counts", () => pair(async (a, b) => {

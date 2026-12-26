@@ -157,6 +157,81 @@ test("filtered pages count the entire range but only signal more for matching ke
   }
 });
 
+test("pinned pages filter and sort the versions visible at the requested revision", () => {
+  const store = new MvccStore();
+  for (const name of ["a", "b", "c", "d", "e"]) store.put({ key: b(name), value: b(name) });
+  const revision = store.revision;
+  store.delete({ key: b("b") });
+  store.put({ key: b("c"), value: b("changed") });
+  store.put({ key: b("c\0") });
+  store.put({ key: b("e"), value: b("changed") });
+
+  const page = { key: b("b"), range_end: b("f"), revision, limit: 2, max_mod_revision: 5 };
+  for (const sort_order of ["ASCEND", "DESCEND"]) {
+    const result = store.range({ ...page, sort_order });
+    assert.equal(result.header.revision, store.revision.toString());
+    assert.equal(result.count, "4");
+    assert.equal(result.more, true);
+    assert.deepEqual(result.kvs.map((kv) => kv.value.toString()), sort_order === "ASCEND" ? ["b", "c"] : ["d", "c"]);
+    const last = store.range({ ...page, sort_order, min_create_revision: 4 });
+    assert.equal(last.count, "4");
+    assert.equal(last.more, false);
+    assert.equal(last.kvs.length, 2);
+  }
+  const count = store.range({ ...page, count_only: true, sort_target: "VALUE" });
+  assert.equal(count.count, "4");
+  assert.equal(count.more, false);
+  assert.deepEqual(count.kvs, []);
+});
+
+test("a pinned page stops scanning at its limit and a count skips the page scan", () => {
+  const store = new MvccStore();
+  for (const name of ["a", "b", "c", "d"]) store.put({ key: b(name) });
+  const page = { key: b("a"), range_end: b("e"), revision: store.revision, limit: 2 };
+  store.put({ key: b("other") });
+  const scan = store.index.scan.bind(store.index);
+  let visits = 0;
+  store.index.scan = (start, end, visit) => scan(start, end, (item) => {
+    visits++;
+    return visit(item);
+  });
+  assert.equal(store.range({ ...page, count_only: true }).count, "4");
+  assert.equal(visits, 0);
+  assert.equal(store.range(page).kvs.length, 2);
+  assert.equal(visits, 2);
+});
+
+test("pinned counts survive a chunk split, recreation, compaction and restore", async () => {
+  const store = new MvccStore();
+  const key = (i) => Buffer.from([i >> 8, i & 255]);
+  for (let i = 0; i < 1024; i += 2) store.put({ key: key(i) });
+  const original = store.revision;
+  store.delete({ key: key(1022) });
+  const deleted = store.revision;
+  const all = { key: key(0), range_end: b("\0"), count_only: true };
+  // Cache the full chunk, then split it with an insertion to the left of the deleted key.
+  assert.equal(store.range({ ...all, revision: original }).count, "512");
+  store.put({ key: key(1) });
+  assert.equal(store.range({ ...all, revision: original }).count, "512");
+  store.put({ key: key(1022) });
+  const check = (reader) => {
+    assert.equal(reader.range(all).count, "513");
+    assert.equal(reader.range({ ...all, revision: deleted }).count, "511");
+    assert.equal(reader.range({ ...all, revision: original }).count, "512");
+    const page = reader.range({ ...all, revision: original, count_only: false, sort_order: "DESCEND", limit: 1 });
+    assert.equal(page.count, "512");
+    assert.equal(page.more, true);
+    assert.equal(page.kvs[0].create_revision, original.toString());
+  };
+  check(store);
+  store.compact(original);
+  await store.waitCompaction();
+  check(store);
+  const restored = new MvccStore();
+  restored.restore(store.snapshot());
+  check(restored);
+});
+
 test("stale WAL temporary files are recovered at startup", () => {
   const directory = fs.mkdtempSync(join(tmpdir(), "etcd-stale-wal-"));
   const identity = identityFor({});
