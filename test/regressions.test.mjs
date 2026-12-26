@@ -119,6 +119,44 @@ test("indexed ranges and revisions survive deletion, compaction and restore", as
   restored.stopCompaction();
 });
 
+test("descending pages skip deleted keys across index chunks and respect exclusive ends", () => {
+  const store = new MvccStore();
+  const key = (i) => Buffer.from([i >> 8, i & 255]);
+  for (let i = 0; i < 1030; i++) store.put({ key: key(i) });
+  store.delete({ key: key(511) });
+  store.delete({ key: key(512) });
+  const page = { key: key(507), range_end: key(515), sort_order: "DESCEND", limit: "3" };
+  const result = store.range(page);
+  assert.deepEqual(result.kvs.map((kv) => kv.key), [514, 513, 510].map(key));
+  assert.equal(result.count, "6");
+  assert.equal(result.more, true);
+
+  const boundary = store.range({ ...page, range_end: key(512), limit: "4" });
+  assert.deepEqual(boundary.kvs.map((kv) => kv.key), [510, 509, 508, 507].map(key));
+  assert.equal(boundary.more, false);
+  assert.deepEqual(store.range({ ...page, range_end: b("\0") }).kvs.map((kv) => kv.key), [1029, 1028, 1027].map(key));
+  assert.deepEqual(store.range({ ...page, range_end: key(507) }).kvs, []);
+});
+
+test("filtered pages count the entire range but only signal more for matching keys", () => {
+  const store = new MvccStore();
+  for (const name of ["a", "b", "c", "d", "e"]) store.put({ key: b(name) });
+  const before = store.revision.toString();
+  store.put({ key: b("b") });
+  store.put({ key: b("d") });
+  const page = { key: b("a"), range_end: b("f"), limit: "2", max_mod_revision: before };
+  for (const sort_order of ["ASCEND", "DESCEND"]) {
+    const result = store.range({ ...page, sort_order });
+    assert.equal(result.count, "5");
+    assert.equal(result.more, true);
+    assert.deepEqual(result.kvs.map((kv) => kv.key.toString()), sort_order === "ASCEND" ? ["a", "c"] : ["e", "c"]);
+    const last = store.range({ ...page, sort_order, max_create_revision: "5" });
+    assert.equal(last.more, false);
+    assert.equal(last.kvs.length, 2);
+    assert.equal(last.count, "5");
+  }
+});
+
 test("stale WAL temporary files are recovered at startup", () => {
   const directory = fs.mkdtempSync(join(tmpdir(), "etcd-stale-wal-"));
   const identity = identityFor({});

@@ -131,4 +131,16 @@ export class KeyIndex {
       }
     }
   }
+
+  /** Walks the same half-open interval as scan, starting just before the exclusive end. */
+  scanReverse(start: string, end: string | undefined, visit: (item: KeyItem) => boolean | void): void {
+    const to = end === undefined ? { chunk: this.chunks.length, item: 0 } : this.position(end);
+    for (let i = to.item ? to.chunk : to.chunk - 1; i >= 0; i--) {
+      const { items } = this.chunks[i]!;
+      for (let j = (i === to.chunk ? to.item : items.length) - 1; j >= 0; j--) {
+        const item = items[j]!;
+        if (item.id < start || visit(item) === false) return;
+      }
+    }
+  }
 }

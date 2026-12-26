@@ -223,33 +223,38 @@ class View {
     const minCreate = requestRevision(request.min_create_revision), maxCreate = requestRevision(request.max_create_revision);
     const order = enumValue(request.sort_order, SORT_ORDERS), target = enumValue(request.sort_target, SORT_TARGETS);
     const filtered = minMod !== 0 || maxMod !== 0 || minCreate !== 0 || maxCreate !== 0;
+    const matchesRevision = (kv: KeyValue): boolean => {
+      const mod = Number(kv.mod_revision), create = Number(kv.create_revision);
+      return (minMod === 0 || mod >= minMod) && (maxMod === 0 || mod <= maxMod) &&
+        (minCreate === 0 || create >= minCreate) && (maxCreate === 0 || create <= maxCreate);
+    };
     const end = request.range_end;
     let kvs: KeyValue[], count: number, more: boolean;
     if (end?.length && !this.staged.size && (revision <= 0 || revision === this.revision) &&
-      (request.count_only || !filtered && target === "KEY" && order !== "DESCEND")) {
-      // The usual read of a range visits only the entries that it returns.
+      (request.count_only || target === "KEY")) {
+      // Count before filtering, as in the general path. A filtered page needs one extra match to know if more exist.
       const start = keyId(request.key), stop = end.length === 1 && end[0] === 0 ? undefined : keyId(end);
       count = this.index.count(start, stop);
       kvs = [];
       if (!request.count_only && count) {
-        const wanted = limit > 0 ? Math.min(limit, count) : count;
-        this.index.scan(start, stop, (item) => {
-          if (item.live) kvs.push(item.versions[item.versions.length - 1]!.kv);
+        const wanted = limit > 0 ? Math.min(limit + (filtered ? 1 : 0), count) : count;
+        const visit = (item: KeyItem) => {
+          if (!item.live) return true;
+          const kv = item.versions[item.versions.length - 1]!.kv;
+          if (!filtered || matchesRevision(kv)) kvs.push(kv);
           return kvs.length < wanted;
-        });
+        };
+        if (order === "DESCEND") this.index.scanReverse(start, stop, visit);
+        else this.index.scan(start, stop, visit);
       }
-      more = !request.count_only && limit > 0 && count > limit;
+      more = !request.count_only && limit > 0 && (filtered ? kvs.length : count) > limit;
+      if (filtered && more) kvs.pop();
     } else {
       kvs = this.all(request.key, end, revision);
       count = kvs.length;
       if (request.count_only) kvs = [];
-      if (filtered) {
-        kvs = kvs.filter((kv) => {
-          const mod = Number(kv.mod_revision), create = Number(kv.create_revision);
-          return (minMod === 0 || mod >= minMod) && (maxMod === 0 || mod <= maxMod) &&
-            (minCreate === 0 || create >= minCreate) && (maxCreate === 0 || create <= maxCreate);
-        });
-      } else if (limit > 0 && kvs.length > limit + 1 && order === "NONE") kvs = kvs.slice(0, limit + 1); // etcd sorts only these.
+      if (filtered) kvs = kvs.filter(matchesRevision);
+      else if (limit > 0 && kvs.length > limit + 1 && order === "NONE") kvs = kvs.slice(0, limit + 1); // etcd sorts only these.
       if (kvs.length > 1 && (target !== "KEY" || order === "DESCEND")) sortEntries(kvs, target, order === "DESCEND");
       more = limit > 0 && kvs.length > limit;
       if (more) kvs = kvs.slice(0, limit);
