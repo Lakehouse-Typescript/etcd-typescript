@@ -285,6 +285,25 @@ test("transaction branches, nested transactions and atomic errors", () => pair(a
   await same(a, b, (c) => c.getPrefix("/"));
 }));
 
+test("transaction pages and prefix comparisons match the release before and after writes", () => pair(async (a, b) => {
+  const prefix = "/txn/", range = { prefix: true, limit: 2 };
+  for (const client of [a, b]) {
+    await client.transaction().then(...["a", "b", "c", "d"].map((k) => op.put(prefix + k, "old"))).commit();
+  }
+  const revision = (await a.range(prefix, range)).header.revision;
+  await same(a, b, (c) => c.transaction().if(compare(prefix, "VALUE", "EQUAL", "old", { prefix: true }))
+    .then(op.put("/txn/c", "changed"), op.delete("/txn/a"), op.put("/txn/b\0", "insert"),
+      op.range(prefix, range), op.range(prefix, { ...range, sortOrder: "DESCEND" }),
+      op.range(prefix, { ...range, revision }), op.range(prefix, { ...range, countOnly: true }),
+      op.txn({ success: [op.range(prefix, { ...range, minModRevision: BigInt(revision) + 1n })] }))
+    .commit());
+  for (const key of [prefix, "/empty/"]) {
+    for (const cmp of [compare(key, "VERSION", "EQUAL", 0, { prefix: true }), compare(key, "VALUE", "NOT_EQUAL", "changed", { prefix: true })]) {
+      await same(a, b, (c) => c.transaction().if(cmp).then(op.range(prefix, range)).else(op.range("/txn/c")).commit());
+    }
+  }
+}));
+
 test("nested transaction alternatives can put and delete the same key", () => pair(async (a, b) => {
   const key = Buffer.from("/alternative");
   const nested = {

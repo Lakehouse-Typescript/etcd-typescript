@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import * as grpc from "@grpc/grpc-js";
-import { EtcdClient, Session } from "../dist/index.js";
+import { compare, EtcdClient, op, Session } from "../dist/index.js";
 import { LeaseStore } from "../dist/core/leases.js";
 import { SimpleTokenStore, AuthStore } from "../dist/core/auth.js";
 import { nativeBindings } from "../dist/core/native.js";
@@ -199,6 +199,72 @@ test("a pinned page stops scanning at its limit and a count skips the page scan"
   assert.equal(visits, 0);
   assert.equal(store.range(page).kvs.length, 2);
   assert.equal(visits, 2);
+});
+
+test("transaction pages merge pending puts and deletes in byte order at the requested revision", () => {
+  const store = new MvccStore();
+  const key = (i) => Buffer.from([i >> 8, i & 255]);
+  for (let i = 0; i < 1030; i += 2) store.put({ key: key(i), value: key(i) });
+  store.delete({ key: key(1022) });
+  const revision = store.revision;
+  const page = { rangeEnd: key(1029), limit: 4 };
+  const read = (options) => op.range(key(1019), { ...page, ...options });
+  const result = store.txn({ success: [
+    op.put(key(1029), "outside"), op.put(key(1027), "tail"), op.put(key(1022), "recreated"),
+    op.put(key(1020), "updated"), op.put(key(1019), "head"), op.delete(key(1024)),
+    read(), read({ sortOrder: "DESCEND" }), read({ revision }), read({ countOnly: true }),
+    read({ minModRevision: revision + 1n, limit: 3 }), read({ maxModRevision: revision }),
+    read({ rangeEnd: key(1020) }), read({ rangeEnd: key(1018) }),
+  ] });
+  const pages = result.responses.slice(6).map((r) => r.response_range);
+  const check = (i, keys, more, count = 6) => {
+    assert.deepEqual(pages[i].kvs.map((kv) => kv.key), keys.map(key));
+    assert.equal(pages[i].count, String(count));
+    assert.equal(pages[i].more, more);
+    assert.equal(pages[i].header.revision, String(revision + 1n));
+  };
+  check(0, [1019, 1020, 1022, 1026], true);
+  assert.equal(pages[0].kvs[1].value.toString(), "updated");
+  check(1, [1028, 1027, 1026, 1022], true);
+  check(2, [1020, 1024, 1026, 1028], false, 4);
+  check(3, [], false);
+  check(4, [1019, 1020, 1022], true);
+  check(5, [1026, 1028], false);
+  check(6, [1019], false, 1);
+  check(7, [], false, 0);
+  assert.deepEqual(store.range(read().request_range), pages[0]);
+});
+
+test("small transaction reads and failed comparisons stop scanning the index early", () => {
+  const store = new MvccStore();
+  for (let i = 0; i < 1024; i++) store.put({ key: b("/" + String(i).padStart(4, "0")), value: b("v") });
+  let visits = 0;
+  for (const name of ["scan", "scanReverse"]) {
+    const scan = store.index[name].bind(store.index);
+    store.index[name] = (start, end, visit) => scan(start, end, (item) => {
+      visits++;
+      return visit(item);
+    });
+  }
+  const read = (options) => {
+    visits = 0;
+    const result = store.txn({ success: [op.put("/0500", "new"), op.range("/", { prefix: true, limit: 2, ...options })] });
+    const page = result.responses[1].response_range;
+    assert.equal(page.count, "1024");
+    assert.equal(page.kvs.length, options.countOnly ? 0 : 2);
+  };
+  read({ countOnly: true });
+  assert.equal(visits, 0);
+  read({ sortOrder: "DESCEND" });
+  assert.equal(visits, 2);
+  read({ revision: store.revision });
+  assert.equal(visits, 2);
+  read({ minModRevision: 2 });
+  assert.equal(visits, 3);
+  visits = 0;
+  const result = store.txn({ compare: [compare("/", "VALUE", "EQUAL", "mismatch", { prefix: true })] });
+  assert.equal(result.succeeded, false);
+  assert.equal(visits, 1);
 });
 
 test("pinned counts survive a chunk split, recreation, compaction and restore", async () => {

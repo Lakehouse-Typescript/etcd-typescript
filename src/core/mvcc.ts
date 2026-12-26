@@ -141,6 +141,11 @@ function validateWrites(operations: RequestOp[]): Writes {
   return writes;
 }
 
+/** The one-byte zero end denotes all remaining keys. */
+function rangeEndId(end: Uint8Array): string | undefined {
+  return end.length === 1 && end[0] === 0 ? undefined : keyId(end);
+}
+
 function compareNumbers(a: bigint, b: bigint): number { return a < b ? -1 : a > b ? 1 : 0; }
 
 function compareKv(cmp: Compare, kv: KeyValue | undefined): boolean {
@@ -190,26 +195,63 @@ class View {
     return item?.live ? item.versions[item.versions.length - 1]!.kv : undefined;
   }
 
+  private count(start: string, stop: string | undefined, at: number): number {
+    let count = this.index.count(start, stop, at);
+    if (!at) {
+      // A new key starts at version 1. Replacing a value leaves the count unchanged.
+      for (const { id, deleted, kv } of this.writes) {
+        if (id < start || stop !== undefined && id >= stop) continue;
+        if (deleted) count--;
+        else if (kv.version === "1") count++;
+      }
+    }
+    return count;
+  }
+
+  /** Merge only the pending puts into the ordered index. An explicit past revision ignores the transaction's writes. */
+  private scan(start: string, stop: string | undefined, at: number, descending: boolean, visit: (kv: KeyValue) => boolean): void {
+    const staged = !at && this.staged.size ? this.staged : undefined;
+    const pending: Array<{ id: string; kv: KeyValue }> = [];
+    if (staged) {
+      for (const [id, kv] of staged) {
+        if (kv && id >= start && (stop === undefined || id < stop)) pending.push({ id, kv });
+      }
+      pending.sort((a, b) => a.id < b.id ? -1 : 1);
+      if (descending) pending.reverse();
+    }
+    let next = 0, scanning = true;
+    const flush = (through?: string) => {
+      while (scanning && next < pending.length) {
+        const { id, kv } = pending[next]!;
+        if (through !== undefined && (descending ? id < through : id > through)) break;
+        scanning = visit(kv);
+        next++;
+      }
+    };
+    const read = (item: KeyItem) => {
+      if (staged) {
+        flush(item.id);
+        // Both a put and a deletion hide the committed value.
+        if (!scanning || staged.has(item.id)) return scanning;
+      }
+      const kv = at ? visibleAt(item, at)?.kv : item.live ? item.versions[item.versions.length - 1]!.kv : undefined;
+      if (kv) scanning = visit(kv);
+      return scanning;
+    };
+    if (descending) this.index.scanReverse(start, stop, read);
+    else this.index.scan(start, stop, read);
+    flush();
+  }
+
   private all(key: Uint8Array, end: Uint8Array | undefined, revision = 0): KeyValue[] {
-    const current = revision <= 0 || revision === this.revision, start = keyId(key);
+    const at = revision > 0 && revision < this.revision ? revision : 0, start = keyId(key);
     if (!end?.length) {
-      const item = current ? undefined : this.index.find(start);
-      const kv = current ? this.lookup(start) : item && visibleAt(item, revision)?.kv;
+      const item = at ? this.index.find(start) : undefined;
+      const kv = at ? item && visibleAt(item, at)?.kv : this.lookup(start);
       return kv ? [kv] : [];
     }
-    const stop = end.length === 1 && end[0] === 0 ? undefined : keyId(end), kvs: KeyValue[] = [];
-    if (current && this.staged.size) {
-      const found = new Map<string, KeyValue>();
-      this.index.scan(start, stop, (item) => {
-        if (item.live && !this.staged.has(item.id)) found.set(item.id, item.versions[item.versions.length - 1]!.kv);
-      });
-      for (const [id, kv] of this.staged) if (kv && id >= start && (stop === undefined || id < stop)) found.set(id, kv);
-      return [...found].sort(([a], [b]) => a < b ? -1 : 1).map(([, kv]) => kv);
-    }
-    this.index.scan(start, stop, (item) => {
-      const kv = current ? item.live ? item.versions[item.versions.length - 1]!.kv : undefined : visibleAt(item, revision)?.kv;
-      if (kv) kvs.push(kv);
-    });
+    const kvs: KeyValue[] = [];
+    this.scan(start, rangeEndId(end), at, false, (kv) => { kvs.push(kv); return true; });
     return kvs;
   }
 
@@ -230,21 +272,18 @@ class View {
     };
     const end = request.range_end;
     let kvs: KeyValue[], count: number, more: boolean;
-    if (end?.length && !this.staged.size && (request.count_only || target === "KEY")) {
+    if (end?.length && (request.count_only || target === "KEY")) {
       // Count before filtering, as in the general path. A filtered page needs one extra match to know if more exist.
-      const start = keyId(request.key), stop = end.length === 1 && end[0] === 0 ? undefined : keyId(end);
+      const start = keyId(request.key), stop = rangeEndId(end);
       const at = revision > 0 && revision < this.revision ? revision : 0;
-      count = this.index.count(start, stop, at);
+      count = this.count(start, stop, at);
       kvs = [];
       if (!request.count_only && count) {
         const wanted = limit > 0 ? Math.min(limit + (filtered ? 1 : 0), count) : count;
-        const visit = (item: KeyItem) => {
-          const kv = at ? visibleAt(item, at)?.kv : item.live ? item.versions[item.versions.length - 1]!.kv : undefined;
-          if (kv && (!filtered || matchesRevision(kv))) kvs.push(kv);
+        this.scan(start, stop, at, order === "DESCEND", (kv) => {
+          if (!filtered || matchesRevision(kv)) kvs.push(kv);
           return kvs.length < wanted;
-        };
-        if (order === "DESCEND") this.index.scanReverse(start, stop, visit);
-        else this.index.scan(start, stop, visit);
+        });
       }
       more = !request.count_only && limit > 0 && (filtered ? kvs.length : count) > limit;
       if (filtered && more) kvs.pop();
@@ -285,8 +324,14 @@ class View {
 
   plan(request: TxnRequest): PlannedTxn {
     const succeeded = (request.compare ?? []).every((cmp) => {
-      const kvs = this.all(cmp.key, cmp.range_end);
-      return kvs.length ? kvs.every((kv) => compareKv(cmp, kv)) : compareKv(cmp, undefined);
+      const start = keyId(cmp.key);
+      if (!cmp.range_end?.length) return compareKv(cmp, this.lookup(start));
+      let matches: boolean | undefined;
+      this.scan(start, rangeEndId(cmp.range_end), 0, false, (kv) => {
+        matches = compareKv(cmp, kv);
+        return matches;
+      });
+      return matches ?? compareKv(cmp, undefined);
     });
     const operations = (succeeded ? request.success : request.failure) ?? [];
     return {
