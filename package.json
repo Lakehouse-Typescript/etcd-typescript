@@ -1,7 +1,7 @@
 {
   "name": "etcd-typescript",
   "version": "0.2.0",
-  "description": "Run an etcd v3 cluster or connect to one with a TypeScript gRPC client.",
+  "description": "Run an etcd cluster in Node.js or connect to an existing cluster with a TypeScript gRPC client.",
   "keywords": [
     "etcd",
     "grpc",

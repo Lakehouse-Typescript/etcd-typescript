@@ -1,4 +1,6 @@
-# etcd features
+# etcd TypeScript features
+
+[Quick start](README.md#install) · [etcd-typescript](README.md)
 
 ## Work with keys
 

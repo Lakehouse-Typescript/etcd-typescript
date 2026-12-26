@@ -1,8 +1,8 @@
-# etcd-typescript
+# etcd TypeScript — Distributed key-value storage
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Run an etcd cluster in Node.js or connect to an existing cluster with a TypeScript gRPC client. The server targets etcd v3.7.0 and uses its Raft transport, write-ahead log, and backend formats to work with upstream members and tools.
 
-A TypeScript etcd client and clustered server for Node.js, targeting etcd v3.7.0. The client uses native gRPC. The server uses etcd's Raft transport, WAL and backend formats for interoperability with upstream members and tools.
+Node.js 22.15.0+ · [`etcd-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#install) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Client](#use-the-client) · [Guides](#guides) · [Build](#build) · [License](LICENSE)
 
