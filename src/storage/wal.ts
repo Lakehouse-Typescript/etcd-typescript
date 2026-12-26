@@ -6,7 +6,7 @@ import { Histogram } from "../core/metrics.js";
 import { nativeBindings } from "../core/native.js";
 import { decodeConfState, encodeConfState, type RaftConfState, type RaftWireEntry } from "../raft/codec.js";
 import { decodeRaftEntry } from "../raft/codec.js";
-import { bytesFieldSize, encodeBytes, encodeVarints, readFields, varintSize, wireBytes, wireNumber, writeBytesField, writeVarint } from "../protocol/wire.js";
+import { WireReader, bytesFieldSize, encodeBytes, encodeVarints, readFields, varintSize, wireBytes, wireNumber, writeBytesField, writeVarint } from "../protocol/wire.js";
 import type { HardState, NodeIdentity } from "../raft/types.js";
 
 const SEGMENT_SIZE = 64_000_000;
@@ -84,6 +84,26 @@ function readAt(fd: number, length: number, offset: number): Buffer {
     read += n;
   }
   return data;
+}
+
+// The little-endian length is outside the rolling CRC. A complete protobuf
+// data header gives us a second length, even when the payload was cut short.
+// Inspect only the prefix so a damaged length cannot force a large allocation.
+function declaredRecordSize(prefix: Buffer): number | undefined {
+  const reader = new WireReader(prefix);
+  try {
+    while (reader.next()) {
+      if (reader.field === 3 && reader.type === 2) {
+        const length = reader.number();
+        return reader.offset + length;
+      }
+      if (reader.type !== 0 || (reader.field !== 1 && reader.field !== 2)) return;
+      reader.number();
+    }
+  } catch {
+    // A cut through the header itself may leave an incomplete varint.
+  }
+  return;
 }
 
 // etcd treats a zeroed sector in the final record as a torn write.
@@ -234,12 +254,35 @@ export class EtcdWal {
     while (offset < end) {
       if (end - offset < 8) { repair(); break; }
       const frame = bytes(offset, 8).readBigUInt64LE();
-      if (frame === 0n) break;
+      if (frame === 0n) {
+        // Only the unused space at the end of a preallocated segment is zero.
+        const zeros = Buffer.alloc(256 * 1024);
+        for (let at = offset + 8; at < end; at += zeros.length) {
+          const tail = bytes(at, Math.min(end - at, zeros.length));
+          if (!tail.equals(zeros.subarray(0, tail.length))) {
+            throw new Error("Invalid WAL frame: data follows a zero length");
+          }
+        }
+        break;
+      }
       const countValue = frame & 0x00ffffffffffffffn, padding = Number(frame >> 56n) & 7;
-      if (countValue > BigInt(end - offset - 8 - padding)) { repair(); break; }
+      if (!countValue || countValue > 2_147_483_647n) {
+        throw new Error("Invalid WAL frame length");
+      }
+      if (countValue > BigInt(end - offset - 8 - padding)) {
+        const size = declaredRecordSize(bytes(offset + 8, Math.min(32, end - offset - 8)));
+        if (size !== undefined && size !== Number(countValue)) throw new Error("Invalid WAL frame length");
+        repair();
+        break;
+      }
       const count = Number(countValue);
-      if (!count || count > 2_147_483_647) throw new Error("Invalid WAL frame");
-      const record = bytes(offset + 8, count + padding), torn = () => last && tornRecord(record, offset + 8);
+      const record = bytes(offset + 8, count + padding);
+      const torn = () => {
+        if (!last || !tornRecord(record, offset + 8)) return false;
+        const size = declaredRecordSize(record.subarray(0, count));
+        if (size !== undefined && size !== count) throw new Error("Invalid WAL frame length");
+        return true;
+      };
       let fields: ReturnType<typeof readFields>;
       try { fields = readFields(record.subarray(0, count)); }
       catch (error) { if (torn()) { repair(); break; } throw error; }

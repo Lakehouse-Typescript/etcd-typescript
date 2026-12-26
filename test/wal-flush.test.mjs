@@ -164,3 +164,28 @@ test("replay crosses read windows and skips unused segment space", workspace(asy
   const reopened = new EtcdWal(directory, identity);
   try { assert.deepEqual(reopened.records, entries); } finally { await reopened.close(); }
 }));
+
+test("a corrupt length cannot silently remove complete WAL records", workspace(async (directory) => {
+  const wal = new EtcdWal(directory, identity);
+  const starts = [];
+  for (let i = 1; i <= 100; i++) {
+    starts.push(wal.offset);
+    wal.save(hard(i), i, [entry(i, 128)]);
+  }
+  await wal.close();
+  const path = join(directory, readdirSync(directory).find((name) => name.endsWith(".wal")));
+  const intact = readFileSync(path);
+  for (const at of [starts[50], starts[95]]) {
+    for (const bit of [null, 16n, 32n]) {
+      const damaged = Buffer.from(intact);
+      damaged.writeBigUInt64LE(bit === null ? 0n : damaged.readBigUInt64LE(at) ^ (1n << bit), at);
+      writeFileSync(path, damaged);
+      assert.throws(() => new EtcdWal(directory, identity), /Invalid WAL frame/);
+      assert.deepEqual(readFileSync(path), damaged);
+      assert.equal(readdirSync(directory).some((name) => name.endsWith(".broken")), false);
+    }
+  }
+  writeFileSync(path, intact);
+  const reopened = new EtcdWal(directory, identity);
+  try { assert.equal(reopened.hard.commitIndex, 100); } finally { await reopened.close(); }
+}));
