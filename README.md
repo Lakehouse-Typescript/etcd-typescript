@@ -72,12 +72,16 @@ const server = createEtcdServer({
   listenPeerUrls: ["http://127.0.0.1:0"],
 });
 await server.start();
-await server.waitForReady();
-const client = new EtcdClient({ endpoints: server.clientUrls });
 try {
-  await client.put("/app/message", "hello");
+  await server.waitForReady();
+  const client = new EtcdClient({ endpoints: server.clientUrls });
+  try {
+    await client.put("/app/message", "hello");
+    console.log(await client.get("/app/message", { as: "text" }));
+  } finally {
+    client.close();
+  }
 } finally {
-  client.close();
   await server.close();
 }
 ~~~
