@@ -20,9 +20,10 @@ Both `import` and `require` work.
 
 ## Handle errors
 
-Import `EtcdError` and `isEtcdError` from
-`etcd-typescript/errors`. Use `isEtcdError(error, 'NOT_FOUND')` to narrow a caught value and its
-`code` in TypeScript. The guard checks the error class and the exact code.
+Import `EtcdError` and `isEtcdError` from `etcd-typescript` or
+`etcd-typescript/errors`. Use `isEtcdError(error, 'NOT_FOUND')` to narrow a
+caught value and its `code` in TypeScript. The guard checks the error class
+and the exact code.
 
 ## Build
 

@@ -19,3 +19,4 @@ export type {
   ResponseFor, TransactionResult, TxnRequest, TxnResponse, WatchEvent,
 } from "./core/messages.js";
 export type { ServiceName } from "./protocol/schema.js";
+export { isEtcdError } from "./error-catalog.js";

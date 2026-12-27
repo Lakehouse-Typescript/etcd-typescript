@@ -8,7 +8,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import * as grpc from "@grpc/grpc-js";
 import { EtcdError, isEtcdError } from "etcd-typescript/errors";
-import { compare, EtcdClient, op, Session } from "../dist/index.js";
+import { compare, EtcdClient, isEtcdError as fromRoot, op, Session } from "../dist/index.js";
 import { LeaseStore } from "../dist/core/leases.js";
 import { SimpleTokenStore, AuthStore } from "../dist/core/auth.js";
 import { nativeBindings } from "../dist/core/native.js";
@@ -593,6 +593,7 @@ test("small sorted ranges preserve ordering, revision filters and staged writes"
 });
 
 test("EtcdError matches by class and code", () => {
+  assert.equal(fromRoot, isEtcdError);
   const error = new EtcdError(5, "Unknown key");
   assert.equal(isEtcdError(error, "other"), false);
   assert.equal(isEtcdError(error, "other", "NOT_FOUND"), true);
