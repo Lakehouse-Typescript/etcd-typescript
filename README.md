@@ -38,6 +38,11 @@ The client endpoint is `http://127.0.0.1:2379` and the peer endpoint is `http://
 
 ## Use the client
 
+Keep the member running. Save the following as `message.mjs` and run
+`node message.mjs` twice. Both reads print `hello`. With a fresh data
+directory the transaction prints `true` on the first run and `false` on
+the second, because only the first run creates `/app/version`.
+
 ~~~ts
 import { EtcdClient, compare, op } from "etcd-typescript";
 
@@ -62,7 +67,7 @@ import { EtcdClient } from "etcd-typescript";
 import { createEtcdServer } from "etcd-typescript/server";
 
 const server = createEtcdServer({
-  dataDir: "./data/default",
+  dataDir: "./data/embedded",
   listenClientUrls: ["http://127.0.0.1:0"],
   listenPeerUrls: ["http://127.0.0.1:0"],
 });
