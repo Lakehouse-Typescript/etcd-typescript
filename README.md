@@ -18,6 +18,12 @@ The client works on its own. The server also uses a native file lock, built duri
 
 Both `import` and `require` work.
 
+## Handle errors
+
+Import `EtcdError` and `isEtcdError` from
+`etcd-typescript/errors`. Use `isEtcdError(error, 'NOT_FOUND')` to narrow a caught value and its
+`code` in TypeScript. The guard checks the error class and the exact code.
+
 ## Build
 
 Requires Node.js 22.15 or later, Python, and a C compiler for the native file lock.

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import * as grpc from "@grpc/grpc-js";
+import { EtcdError, isEtcdError } from "etcd-typescript/errors";
 import { compare, EtcdClient, op, Session } from "../dist/index.js";
 import { LeaseStore } from "../dist/core/leases.js";
 import { SimpleTokenStore, AuthStore } from "../dist/core/auth.js";
@@ -589,4 +590,14 @@ test("small sorted ranges preserve ordering, revision filters and staged writes"
   ] });
   const pages = result.responses.slice(3).map((r) => r.response_range);
   assert.deepEqual(pages.map((r) => [r.kvs[0].key.toString(), r.more, r.count]), [["a", true, "4"], ["e", true, "4"]]);
+});
+
+test("EtcdError matches by class and code", () => {
+  const error = new EtcdError(5, "Unknown key");
+  assert.equal(isEtcdError(error, "other"), false);
+  assert.equal(isEtcdError(error, "other", "NOT_FOUND"), true);
+  assert.ok(isEtcdError(error, "NOT_FOUND"));
+  assert.ok(isEtcdError(error));
+  assert.equal(isEtcdError({ code: "NOT_FOUND" }), false);
+  assert.equal(isEtcdError(null), false);
 });
