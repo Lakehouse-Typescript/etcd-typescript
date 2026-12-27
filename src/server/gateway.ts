@@ -77,54 +77,63 @@ function json(value: unknown): string {
   });
 }
 
-async function body(request: GatewayRequest): Promise<Wire> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const raw of request) {
-    const chunk = Buffer.from(raw as Uint8Array);
-    size += chunk.length;
-    if (size > 16 * 1024 * 1024) throw new EtcdError(RpcCode.ResourceExhausted, "Request is too large");
-    chunks.push(chunk);
-  }
+const maximumRequestBytes = 16 * 1024 * 1024;
+
+function parseObject(raw: string): Wire {
   try {
-    const value = parseJson(Buffer.concat(chunks).toString("utf8") || "{}");
+    const value = parseJson(raw);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
     return value as Wire;
   } catch { throw new EtcdError(RpcCode.InvalidArgument, "Invalid JSON request"); }
 }
 
+async function body(request: GatewayRequest): Promise<Wire> {
+  const decoder = new StringDecoder("utf8"), parts: string[] = [];
+  let size = 0;
+  for await (const raw of request) {
+    const chunk = raw as Uint8Array;
+    size += chunk.length;
+    if (size > maximumRequestBytes) throw new EtcdError(RpcCode.ResourceExhausted, "Request is too large");
+    parts.push(decoder.write(chunk));
+  }
+  parts.push(decoder.end());
+  return parseObject(parts.join("") || "{}");
+}
+
 async function* messages(request: GatewayRequest): AsyncGenerator<Wire> {
-  const decoder = new StringDecoder("utf8"), limit = 16 * 1024 * 1024;
-  let pending = "", cursor = 0, depth = 0, quoted = false, escaped = false;
+  const decoder = new StringDecoder("utf8"), parts: string[] = [];
+  let size = 0, depth = 0, quoted = false, escaped = false;
+  const append = (text: string): void => {
+    if (!text) return;
+    size += Buffer.byteLength(text);
+    if (size > maximumRequestBytes) throw new EtcdError(RpcCode.ResourceExhausted, "Request is too large");
+    parts.push(text);
+  };
+  // A chunk can contain several JSON objects or only part of one. Scan each character once.
   const consume = function* (part: string): Generator<Wire> {
-    pending += part;
-    while (cursor < pending.length) {
-      const character = pending[cursor++]!;
+    let start = 0;
+    for (let cursor = 0; cursor < part.length; cursor++) {
+      const character = part[cursor]!;
       if (quoted) {
         if (escaped) escaped = false;
         else if (character === "\\") escaped = true;
         else if (character === '"') quoted = false;
-      } else if (character === '"') quoted = true;
+      } else if (depth === 0 && /\s/.test(character)) start = cursor + 1;
+      else if (depth === 0 && character !== "{") throw new EtcdError(RpcCode.InvalidArgument, "Invalid JSON request");
+      else if (character === '"') quoted = true;
       else if (character === "{" || character === "[") depth++;
-      else if (character === "}" || character === "]") {
-        if (--depth < 0) throw new EtcdError(RpcCode.InvalidArgument, "Invalid JSON request");
-        if (depth === 0) {
-          const raw = pending.slice(0, cursor);
-          if (Buffer.byteLength(raw) > limit) throw new EtcdError(RpcCode.ResourceExhausted, "Request is too large");
-          try {
-            const value = parseJson(raw);
-            if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
-            yield value as Wire;
-          } catch { throw new EtcdError(RpcCode.InvalidArgument, "Invalid JSON request"); }
-          pending = pending.slice(cursor); cursor = 0;
-        }
-      } else if (depth === 0 && /\s/.test(character)) {
-        pending = pending.slice(cursor); cursor = 0;
-      } else if (depth === 0) throw new EtcdError(RpcCode.InvalidArgument, "Invalid JSON request");
+      else if ((character === "}" || character === "]") && --depth === 0) {
+        append(part.slice(start, cursor + 1));
+        const value = parseObject(parts.join(""));
+        parts.length = 0;
+        size = 0;
+        start = cursor + 1;
+        yield value;
+      }
     }
-    if (pending.length > limit) throw new EtcdError(RpcCode.ResourceExhausted, "Request is too large");
+    append(part.slice(start));
   };
-  for await (const chunk of request) yield* consume(decoder.write(Buffer.from(chunk as Uint8Array)));
+  for await (const chunk of request) yield* consume(decoder.write(chunk as Uint8Array));
   yield* consume(decoder.end());
   if (depth || quoted) throw new EtcdError(RpcCode.InvalidArgument, "Invalid JSON request");
 }

@@ -28,7 +28,7 @@ try {
 }
 ~~~
 
-`compare(key, target, result, value)` takes text or bytes for the `VALUE` target and a 64-bit integer for `VERSION`, `CREATE`, `MOD`, and `LEASE`. A key that does not exist counts as 0, so `compare(key, "CREATE", "EQUAL", 0)` means "the key is missing".
+`compare(key, target, result, value)` takes text or bytes for the `VALUE` target and a 64-bit integer for `VERSION`, `CREATE`, `MOD`, and `LEASE`. An absent key has creation revision 0. Use `compare(key, "CREATE", "EQUAL", 0)` to create it only on the first write.
 
 `succeeded` tells which operations ran. `responses` lists their results in the same order, typed by the operations of the chain. To add operations in a loop, annotate the variable as `Transaction` and check each response for the field it carries. A transaction runs only when you call `commit()`.
 
@@ -60,7 +60,9 @@ for await (const { events = [] } of client.watch("/jobs/", { prefix: true, as: J
 }
 ~~~
 
-A schema comes from Zod, Valibot, ArkType, or another library that follows Standard Schema. A function that returns the checked value works as well. A value that is not JSON or does not fit the schema throws `InvalidValueError` with its `code`, `key`, `revision`, and `issues`. The value itself stays out of the error because it can be a secret. The error ends a watch after the changes before it have arrived. To skip the value, together with later changes from the same transaction, watch again with `startRevision: BigInt(error.revision) + 1n`.
+Use a Standard Schema from Zod, Valibot, ArkType or another compatible library. You can also pass a function that returns the checked value.
+
+JSON parsing and schema validation errors raise `InvalidValueError`. Its `code`, `key`, `revision` and `issues` describe the problem while keeping the stored value private. A watch delivers preceding changes before it ends with this error. To skip the value and later changes in the same transaction, resume with `startRevision: BigInt(error.revision) + 1n`.
 
 ## Options
 
@@ -143,7 +145,7 @@ const result = await client.transaction()
 if (!result.succeeded) throw new Error("The lock was lost");
 ~~~
 
-Sessions renew their leases. When etcd cannot be reached for as long as the lease lasts, another client can take the lock. `session.signal` aborts at that moment, so pass it to work that needs the lock.
+Sessions renew their leases automatically. A connection outage lasting a full lease period lets another client take the lock. Pass `session.signal` to work that requires the lock so it stops when the signal aborts.
 
 `client.election(name, session)` provides campaign, proclaim, leader, observe, and resign operations. Pass `timeoutMs` or a signal to `lock` and `campaign` to bound acquisition time. Use `grantLease` to create a lease, then call its `keepAlive` or `revoke` method. The client also provides `leaseTimeToLive`, `listLeases`, and `revokeLease`.
 
@@ -197,13 +199,13 @@ try {
 | `UNAVAILABLE` | No endpoint could be reached, or the cluster has no leader |
 | `DEADLINE_EXCEEDED` | `timeoutMs` passed. A write may still have taken effect |
 | `CANCELLED` | The signal was aborted. `cause` holds its reason |
-| `NOT_FOUND` | The lease or the member does not exist |
+| `NOT_FOUND` | The requested lease or member is absent. Check the ID against the current lease or member list |
 | `OUT_OF_RANGE` | The revision was compacted or lies in the future |
-| `FAILED_PRECONDITION` | The current state does not allow the call, for example because the session of a lock has ended |
-| `PERMISSION_DENIED`, `UNAUTHENTICATED` | The user may not access the key, or the token is not valid |
+| `FAILED_PRECONDITION` | Check the required state. For example, start a new lock session after the previous session ends |
+| `PERMISSION_DENIED`, `UNAUTHENTICATED` | Check the user’s access to the key or renew the authentication token |
 | `RESOURCE_EXHAUSTED` | The storage quota is used up, or a message is too large |
 
-`CompactedError` from a watch is an `EtcdError` with the compacted `revision`. `InvalidValueError` reports a stored value that does not fit the `as` option.
+`CompactedError` from a watch is an `EtcdError` with the compacted `revision`. Use `InvalidValueError.issues` to match the stored data to the format required by `as`.
 
 ## Connections
 

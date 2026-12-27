@@ -30,6 +30,8 @@
     "NOTICE",
     "LICENSE"
   ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -42,7 +44,8 @@
     "./server": {
       "types": "./dist/server/index.d.ts",
       "default": "./dist/server/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "etcd": "bin/etcd-ts.js",

@@ -34,6 +34,20 @@ async function enableAuth(client) {
 
 const jwt = (ttlMs) => ({ bcryptCost: 4, authToken: { type: "jwt", signMethod: "HS256", privateKey: Buffer.from("k".repeat(40)), ttlMs } });
 
+test("the gateway reads adjacent and fragmented keepalives with nested JSON", { timeout: 30000 }, () => withMember({}, async ({ client, endpoint }) => {
+  await client.grantLease(60, "101");
+  await client.grantLease(60, "102");
+  const first = JSON.stringify({ ID: "101", extra: [{ text: '東京"\\}[' }] });
+  const bytes = Buffer.from(" \n" + first + '{"ID":"102"}\r\n');
+  async function* fragments() { for (const byte of bytes) yield Uint8Array.of(byte); }
+  const response = await fetch(endpoint + "/v3/lease/keepalive", { method: "POST", body: fragments(), duplex: "half" });
+  const replies = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(replies.map(({ result }) => result.ID), ["101", "102"]);
+  const invalid = await fetch(endpoint + "/v3/lease/keepalive", { method: "POST", body: '"not an object"' });
+  assert.equal(invalid.status, 400);
+  assert.match(await invalid.text(), /Invalid JSON request/);
+}));
+
 test("a damaged HTTP watch request ends only its own connection", { timeout: 30000 }, () => withMember({}, async ({ client, endpoint }) => {
   const create = JSON.stringify({ create_request: { key: "AA==", range_end: "AA==" } });
   const response = await fetch(endpoint + "/v3/watch", { method: "POST", body: create.repeat(100) + "]" });

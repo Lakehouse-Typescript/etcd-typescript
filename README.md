@@ -4,7 +4,7 @@ Run an etcd cluster in Node.js or connect to an existing cluster with a TypeScri
 
 Node.js 22.15.0+ · [`etcd-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#install) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Client](#use-the-client) · [Guides](#guides) · [Build](#build) · [License](LICENSE)
+[Quick start](#install) · [Embedded server](#embed-the-server) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Client](#use-the-client) · [Guides](#guides) · [Build](#build) · [License](LICENSE)
 
 ## Install
 
@@ -14,9 +14,14 @@ The installed command is `etcd`. Its aliases are `etcd-ts` and `etcd-typescript`
 npm install etcd-typescript
 ~~~
 
-The client works on its own. The server also uses a native file lock, built during installation when Python and a C compiler are available. Run `npm rebuild etcd-typescript` after installing those tools to retry. In a source checkout, use `npm run build:native` to require a successful build.
+To connect to an existing member, go straight to [Use the client](#use-the-client).
+For a local round trip, [run a member](#run-a-member) first, then use the client from a second terminal.
 
-Both `import` and `require` work.
+The server uses a native file lock. Install Python and a C compiler before installing the package,
+or run `npm rebuild etcd-typescript` after installing those tools. In a source checkout,
+`npm run build:native` verifies the native build.
+
+The client works independently of the native file lock. Both `import` and `require` work.
 
 ## Handle errors
 
@@ -52,7 +57,7 @@ node --test test/lease-checkpoint.test.mjs
 npx etcd --data-dir ./data/default
 ~~~
 
-The client endpoint is `http://127.0.0.1:2379` and the peer endpoint is `http://127.0.0.1:2380`. Run `npx etcd --help` for options.
+The default client endpoint is `http://127.0.0.1:2379`. Members communicate over the peer endpoint at `http://127.0.0.1:2380`. Run `npx etcd --help` for the full set of options.
 
 ## Use the client
 

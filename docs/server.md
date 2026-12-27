@@ -41,7 +41,7 @@ A write is confirmed after its WAL record is on the disk of a majority. Requests
 
 A running member keeps `member/snap/db` locked, as etcd does. `etcdutl` and `bbolt` wait for that lock, so stop the member before you use them on its data directory, or run them on a saved snapshot.
 
-On startup, an incomplete final WAL record is backed up with a `.broken` suffix before the valid records are recovered.
+At startup, the member saves a partial final WAL record with a `.broken` suffix before recovering all complete records.
 
 ## Three members
 
@@ -96,13 +96,13 @@ The functions of `etcd-typescript/server` and `start()` throw an `EtcdServerErro
 
 | `code` | Meaning |
 | --- | --- |
-| `INVALID_OPTIONS` | An option is missing, wrong, or conflicts with another one |
-| `INVALID_DATA_DIR` | The data directory is damaged or belongs to another member |
-| `INVALID_SNAPSHOT` | The bytes for `restoreSnapshot` are damaged or not a snapshot |
-| `DISCOVERY_FAILED` | The other members were not found, or they do not match the options |
-| `FILE_LOCK_UNAVAILABLE` | The file lock was not compiled during the installation |
+| `INVALID_OPTIONS` | Check required options, their values and combinations |
+| `INVALID_DATA_DIR` | Verify directory integrity and the member identity |
+| `INVALID_SNAPSHOT` | Supply the complete bytes of a valid snapshot to `restoreSnapshot` |
+| `DISCOVERY_FAILED` | Check that the expected members are reachable and match the discovery options |
+| `FILE_LOCK_UNAVAILABLE` | Build the native file lock with Python and a C compiler installed |
 | `DATA_DIR_IN_USE` | Another member is using the data directory |
-| `SERVER_CLOSED` | The member was closed or never started |
+| `SERVER_CLOSED` | Start the member first, or create a new member after closing one |
 
 `waitForReady()` rejects with an `EtcdError` with the code `UNAVAILABLE` when the cluster has no leader within `requestTimeoutMs`. Errors of Node.js keep their own code, such as `EADDRINUSE` for a port that is taken.
 
