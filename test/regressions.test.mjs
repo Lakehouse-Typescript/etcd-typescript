@@ -261,6 +261,8 @@ test("small transaction reads and failed comparisons stop scanning the index ear
   assert.equal(visits, 2);
   read({ minModRevision: 2 });
   assert.equal(visits, 3);
+  read({ sortTarget: "VALUE" });
+  assert.equal(visits, 3);
   visits = 0;
   const result = store.txn({ compare: [compare("/", "VALUE", "EQUAL", "mismatch", { prefix: true })] });
   assert.equal(result.succeeded, false);
@@ -551,4 +553,40 @@ test("established watches survive token expiry and still enforce revoked permiss
     assert.equal(cancelled.canceled, true);
     assert.match(cancelled.cancel_reason, /permission denied/);
   } finally { watch?.cancel(); user?.close(); root.close(); await instance.close(); }
+});
+
+test("transaction validation checks all request shapes before nested write conflicts", () => {
+  const duplicate = op.txn({ success: [op.put("x", "a"), op.put("x", "b")] });
+  assert.throws(() => validateTxn({ success: [duplicate], failure: [op.put("", "bad")] }), /key is not provided/);
+  assert.throws(() => validateTxn({ success: [duplicate] }), /duplicate key/);
+  assert.throws(() => validateTxn({ success: [duplicate] }, 2), /too many operations/);
+  assert.doesNotThrow(() => validateTxn({ success: [op.txn({
+    success: [op.put("x", "a")], failure: [op.put("x", "b")],
+  })] }));
+});
+
+test("small sorted ranges preserve ordering, revision filters and staged writes", () => {
+  const store = new MvccStore();
+  for (const key of ["d", "c", "a", "b"]) store.put({ key: b(key), value: b(key === "d" ? "0" : key) });
+  const original = store.revision;
+  store.put({ key: b("a"), value: b("z") });
+  const all = { key: b("a"), range_end: b("z") };
+  for (const sort_target of ["CREATE", "VERSION", "MOD", "VALUE"]) {
+    for (const sort_order of ["ASCEND", "DESCEND", "NONE"]) {
+      for (const options of [{}, { revision: original }, { min_create_revision: 5 }, { max_mod_revision: 1 }, { keys_only: true }]) {
+        const request = { ...all, sort_order, sort_target, ...options };
+        const page = store.range({ ...request, limit: 1 });
+        const full = store.range(request);
+        const candidates = sort_order === "NONE" && !options.min_create_revision && !options.max_mod_revision
+          ? store.range({ ...request, range_end: b("c") }) : full;
+        assert.deepEqual(page, { ...full, more: full.kvs.length > 1, kvs: candidates.kvs.slice(0, 1) });
+      }
+    }
+  }
+  const result = store.txn({ success: [op.delete("d"), op.put("e", "0"), op.put("a", "0"),
+    op.range("a", { rangeEnd: "z", limit: 1, sortTarget: "VALUE", sortOrder: "ASCEND" }),
+    op.range("a", { rangeEnd: "z", limit: 1, sortTarget: "CREATE", sortOrder: "DESCEND" }),
+  ] });
+  const pages = result.responses.slice(3).map((r) => r.response_range);
+  assert.deepEqual(pages.map((r) => [r.kvs[0].key.toString(), r.more, r.count]), [["a", true, "4"], ["e", true, "4"]]);
 });

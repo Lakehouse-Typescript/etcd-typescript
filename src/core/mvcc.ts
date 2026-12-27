@@ -100,6 +100,13 @@ function addPut(writes: Writes, key: Uint8Array): void {
 }
 
 export function validateTxn(request: TxnRequest, budget = Infinity): void {
+  // etcd checks every operation before looking for overlapping writes. Each pass descends the tree once.
+  validateOperations(request, budget);
+  validateWrites(request.success ?? []);
+  validateWrites(request.failure ?? []);
+}
+
+function validateOperations(request: TxnRequest, budget: number): void {
   const compares = request.compare ?? [], success = request.success ?? [], failure = request.failure ?? [];
   const size = Math.max(compares.length, success.length, failure.length);
   if (size > budget) throw errors.invalid("too many operations in txn request");
@@ -115,10 +122,8 @@ export function validateTxn(request: TxnRequest, budget = Infinity): void {
     if (op.request_range) validateRange(op.request_range);
     if (op.request_put) validatePut(op.request_put);
     if (op.request_delete_range) requireKey(op.request_delete_range.key);
-    if (op.request_txn) validateTxn(op.request_txn, budget - size);
+    if (op.request_txn) validateOperations(op.request_txn, budget - size);
   }
-  validateWrites(success);
-  validateWrites(failure);
 }
 
 function validateWrites(operations: RequestOp[]): Writes {
@@ -169,14 +174,11 @@ function compareKv(cmp: Compare, kv: KeyValue | undefined): boolean {
   }
 }
 
-function sortEntries(kvs: KeyValue[], target: string, descending: boolean): void {
-  const compare = target === "KEY" ? (a: KeyValue, b: KeyValue) => Buffer.compare(a.key, b.key)
-    : target === "VALUE" ? (a: KeyValue, b: KeyValue) => Buffer.compare(a.value, b.value)
-    : (a: KeyValue, b: KeyValue) => {
-      const field = target === "VERSION" ? "version" : target === "CREATE" ? "create_revision" : "mod_revision";
-      return Number(a[field]) - Number(b[field]);
-    };
-  kvs.sort(descending ? (a, b) => -compare(a, b) : compare);
+function entryOrder(target: string, descending: boolean): (a: KeyValue, b: KeyValue) => number {
+  const field = target === "VERSION" ? "version" : target === "CREATE" ? "create_revision" : "mod_revision";
+  const compare = target === "VALUE" ? (a: KeyValue, b: KeyValue) => Buffer.compare(a.value, b.value)
+    : (a: KeyValue, b: KeyValue) => Number(a[field]) - Number(b[field]);
+  return descending ? (a, b) => -compare(a, b) : compare;
 }
 
 /** Reads and writes of one request. Writes stay here until the whole request has succeeded. */
@@ -271,31 +273,47 @@ class View {
         (minCreate === 0 || create >= minCreate) && (maxCreate === 0 || create <= maxCreate);
     };
     const end = request.range_end;
-    let kvs: KeyValue[], count: number, more: boolean;
-    if (end?.length && (request.count_only || target === "KEY")) {
-      // Count before filtering, as in the general path. A filtered page needs one extra match to know if more exist.
-      const start = keyId(request.key), stop = rangeEndId(end);
-      const at = revision > 0 && revision < this.revision ? revision : 0;
-      count = this.count(start, stop, at);
-      kvs = [];
-      if (!request.count_only && count) {
-        const wanted = limit > 0 ? Math.min(limit + (filtered ? 1 : 0), count) : count;
-        this.scan(start, stop, at, order === "DESCEND", (kv) => {
-          if (!filtered || matchesRevision(kv)) kvs.push(kv);
-          return kvs.length < wanted;
-        });
-      }
-      more = !request.count_only && limit > 0 && (filtered ? kvs.length : count) > limit;
-      if (filtered && more) kvs.pop();
-    } else {
+    let kvs: KeyValue[] = [], count = 0, more = false;
+    if (!end?.length) {
       kvs = this.all(request.key, end, revision);
       count = kvs.length;
-      if (request.count_only) kvs = [];
-      if (filtered) kvs = kvs.filter(matchesRevision);
-      else if (limit > 0 && kvs.length > limit + 1 && order === "NONE") kvs = kvs.slice(0, limit + 1); // etcd sorts only these.
-      if (kvs.length > 1 && (target !== "KEY" || order === "DESCEND")) sortEntries(kvs, target, order === "DESCEND");
-      more = limit > 0 && kvs.length > limit;
-      if (more) kvs = kvs.slice(0, limit);
+      if (request.count_only || filtered && kvs.length > 0 && !matchesRevision(kvs[0]!)) kvs = [];
+    } else {
+      const start = keyId(request.key), stop = rangeEndId(end);
+      const at = revision > 0 && revision < this.revision ? revision : 0;
+      if (request.count_only || target === "KEY") {
+        count = this.count(start, stop, at);
+        if (!request.count_only && count) {
+          // A filtered page needs one extra match to know if more exist.
+          const wanted = limit > 0 ? Math.min(limit + (filtered ? 1 : 0), count) : count;
+          this.scan(start, stop, at, order === "DESCEND", (kv) => {
+            if (!filtered || matchesRevision(kv)) kvs.push(kv);
+            return kvs.length < wanted;
+          });
+          more = limit > 0 && (filtered ? kvs.length : count) > limit;
+          if (filtered && more) kvs.pop();
+        }
+      } else {
+        const compare = entryOrder(target, order === "DESCEND");
+        // With NONE, etcd takes the first limit + 1 keys before sorting unless revision filters apply.
+        const prefixOnly = order === "NONE" && limit > 0 && !filtered;
+        let matched = 0;
+        this.scan(start, stop, at, false, (kv) => {
+          count++;
+          if (filtered && !matchesRevision(kv)) return true;
+          matched++;
+          // Locks and elections ask for one creation revision. Keep the first key on ties.
+          if (limit !== 1) kvs.push(kv);
+          else if (!kvs.length || compare(kv, kvs[0]!) < 0) kvs[0] = kv;
+          return !prefixOnly || matched <= limit;
+        });
+        if (kvs.length > 1) kvs.sort(compare);
+        more = limit > 0 && matched > limit;
+        if (more) {
+          kvs.length = limit;
+          if (prefixOnly) count = this.count(start, stop, at);
+        }
+      }
     }
     if (request.keys_only) kvs = kvs.map((kv) => ({ ...kv, value: EMPTY, ...(target === "VALUE" ? {} : { lease: "0" }) }));
     return { header: header(this.revision), kvs, more, count: `${count}` as `${bigint}` };

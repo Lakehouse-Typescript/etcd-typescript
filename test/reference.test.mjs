@@ -946,3 +946,21 @@ test("upstream restores TypeScript snapshots", { timeout: 90000, skip: !process.
     authenticated?.close(); await upstream?.close(); await local.close();
   }
 });
+
+test("nested transaction validation and limited sorted ranges match upstream", () => pair(async (a, b) => {
+  const duplicate = op.txn({ success: [op.put("x", "a"), op.put("x", "b")] });
+  for (const client of [a, b]) {
+    await assert.rejects(client.txn({ success: [duplicate], failure: [op.put("", "bad")] }), /key is not provided/);
+  }
+  for (const client of [a, b]) {
+    for (const key of ["d", "c", "a", "b"]) await client.put(key, key === "d" ? "0" : key);
+  }
+  for (const sort_target of ["CREATE", "VALUE", "MOD"]) {
+    for (const sort_order of ["NONE", "ASCEND", "DESCEND"]) {
+      for (const options of [{}, { min_create_revision: "3" }, { max_mod_revision: "2" }]) {
+        await same(a, b, (c) => c.range({ key: Buffer.from("a"), range_end: Buffer.from("z"), limit: "1",
+          sort_target, sort_order, ...options }));
+      }
+    }
+  }
+}));
