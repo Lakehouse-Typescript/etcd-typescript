@@ -5,9 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { services } from "../dist/protocol/schema.js";
 import { encodeConfChange } from "../dist/raft/codec.js";
 import { Raft } from "../dist/raft/node.js";
 import { retry } from "./support.mjs";
+
+// Load RPC descriptors before starting election timers, as the server does.
+services();
 
 const FAST = { heartbeatMs: 20, electionMinMs: 200, electionMaxMs: 400, strictReconfigCheck: false };
 const ids = ["101", "102", "103"];
