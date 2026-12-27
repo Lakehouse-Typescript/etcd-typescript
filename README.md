@@ -34,6 +34,17 @@ npm run build
 npm test
 ~~~
 
+### Check lease recovery
+
+Start with a checkpointed lease, restart the member and renew the lease. The
+fixtures check the saved lifetime across restart and verify that renewal
+clears the previous checkpoint.
+
+```sh
+npm run build
+node --test test/lease-checkpoint.test.mjs
+```
+
 ## Run a member
 
 ~~~sh
