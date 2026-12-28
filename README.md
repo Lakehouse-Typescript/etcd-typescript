@@ -2,9 +2,11 @@
 
 Run an etcd member in Node.js or connect to a cluster with the TypeScript client. Watch keys, coordinate writes with transactions and keep temporary entries alive with leases.
 
-Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-typescript) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
-## Install
+<a id="install"></a>
+
+## Quick start
 
 Use Python and a C compiler to build the local server’s native file lock. For an existing cluster, install the package and [connect the client](#use-the-client).
 
@@ -25,7 +27,7 @@ npx etcd --data-dir ./data/default
 Keep the member running. Save the following as `message.mjs` and run
 `node message.mjs` twice. Both reads print `hello`. With a fresh data
 directory the transaction prints `true` on the first run and `false` on
-the second, because only the first run creates `/app/version`.
+the second. The first run creates `/app/version` and the next finds it in place.
 
 ~~~js
 import { EtcdClient, compare, op } from "etcd-typescript";

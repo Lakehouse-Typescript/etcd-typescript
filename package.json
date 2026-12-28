@@ -27,6 +27,8 @@
     "native/",
     "binding.gyp",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "NOTICE",
     "LICENSE"
   ],
