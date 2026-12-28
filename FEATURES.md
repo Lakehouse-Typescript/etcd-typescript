@@ -17,4 +17,4 @@
 - Start an etcd member as a process or embed the server in an application.
 - Use Raft transport and persistent write-ahead logs to coordinate members.
 
-[Use the client](README.md#use-the-client) · [Page a prefix at one revision](README.md#page-a-prefix-at-one-revision) · [Recover a compacted watch](README.md#recover-a-compacted-watch) · [Server guide](docs/server.md)
+[Use the client](README.md#use-the-client) · [Page a prefix at one revision](GUIDE.md#page-a-prefix-at-one-revision) · [Recover a compacted watch](GUIDE.md#recover-a-compacted-watch) · [Server guide](docs/server.md)
