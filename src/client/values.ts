@@ -23,12 +23,17 @@ interface StandardIssue {
  */
 export type ValueSchema = StandardSchema | ((value: unknown) => unknown);
 
-/** How to return values: as text, as parsed JSON of unknown type, or as JSON that a schema has checked. Keys are text in each case. */
-export type ValueFormat = "text" | "json" | ValueSchema;
+/** Reads the stored bytes directly, before text conversion or JSON parsing. */
+export interface ValueDecoder<Output = unknown> {
+  readonly decode: (bytes: Buffer) => Output | Promise<Output>;
+}
+
+/** How to return values. Keys are text in each case. */
+export type ValueFormat = "text" | "json" | ValueSchema | ValueDecoder;
 
 /** Chooses what a read returns. Without `as`, keys and values are buffers. */
 export interface FormatOption<Format extends ValueFormat> {
-  /** Return `"text"`, parsed `"json"`, or JSON checked by a schema instead of buffers. */
+  /** Choose text, parsed JSON, a JSON schema, or a decoder for the stored bytes. */
   as: Format;
 }
 
@@ -37,7 +42,8 @@ export type ValueOf<Format extends ValueFormat> =
   Format extends "text" ? string : Format extends "json" ? unknown :
   Format extends { readonly "~standard": { readonly validate: (value: unknown) => infer Result } } ?
     Extract<Awaited<Result>, { readonly value: unknown }>["value"] :
-  Format extends (value: unknown) => infer Output ? Awaited<Output> : never;
+  Format extends (value: unknown) => infer Output ? Awaited<Output> :
+  Format extends ValueDecoder<infer Output> ? Awaited<Output> : never;
 
 /** An entry read with this `as` option. */
 export type EntryOf<Format extends ValueFormat> = KeyValue<string, ValueOf<Format>>;
@@ -56,12 +62,12 @@ export interface ValueIssue {
 }
 
 /**
- * Thrown when a stored value is not JSON (`INVALID_JSON`) or its schema rejects it (`INVALID_VALUE`).
+ * Thrown when a stored value is not JSON (`INVALID_JSON`) or a decoder or schema rejects it (`INVALID_VALUE`).
  * The value itself is never part of the error, because it can be a secret.
  */
 export class InvalidValueError extends Error {
   constructor(
-    /** `INVALID_JSON`, or `INVALID_VALUE` when the schema rejected the value. */
+    /** `INVALID_JSON`, or `INVALID_VALUE` when the decoder or schema rejected the value. */
     readonly code: "INVALID_JSON" | "INVALID_VALUE",
     /** The key of the value. */
     readonly key: string,
@@ -78,8 +84,13 @@ export class InvalidValueError extends Error {
 
 const maxIssues = 20;
 
-async function decodeValue(kv: KeyValue, format: ValueFormat, revision: Int64Text): Promise<unknown> {
-  const text = kv.value.toString(), key = kv.key.toString();
+async function decodeValue(bytes: Buffer, format: ValueFormat, key: string, revision: Int64Text): Promise<unknown> {
+  // Standard Schema objects can also have a decode method. Keep their JSON validation path.
+  if (typeof format === "object" && !("~standard" in format)) {
+    try { return await format.decode(bytes); }
+    catch { throw new InvalidValueError("INVALID_VALUE", key, revision); }
+  }
+  const text = bytes.toString();
   if (format === "text") return text;
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new InvalidValueError("INVALID_JSON", key, revision); }
@@ -98,7 +109,8 @@ async function decodeValue(kv: KeyValue, format: ValueFormat, revision: Int64Tex
 }
 
 export async function decodeEntry(kv: KeyValue, format: ValueFormat, revision = kv.mod_revision): Promise<KeyValue<string, unknown>> {
-  return { ...kv, key: kv.key.toString(), value: await decodeValue(kv, format, revision) };
+  const key = kv.key.toString();
+  return { ...kv, key, value: await decodeValue(kv.value, format, key, revision) };
 }
 
 export async function decodeEvent(event: WatchEvent, format: ValueFormat): Promise<EventOf<"json">> {
@@ -109,6 +121,6 @@ export async function decodeEvent(event: WatchEvent, format: ValueFormat): Promi
 
 export function checkFormat(format: ValueFormat | undefined): void {
   if (format === undefined || format === "text" || format === "json" || typeof format === "function" ||
-    typeof format === "object" && format !== null && "~standard" in format) return;
-  throw new TypeError('The "as" option takes "text", "json", a function, or a schema that follows Standard Schema');
+    typeof format === "object" && format !== null && ("~standard" in format || typeof format.decode === "function")) return;
+  throw new TypeError('The "as" option takes "text", "json", a function, a byte decoder, or a schema that follows Standard Schema');
 }

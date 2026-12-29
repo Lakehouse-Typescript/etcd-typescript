@@ -105,7 +105,8 @@ const help = `Usage: ${cliName} [serve|restore] [options]\n\n` +
   "  --mark-compacted                Mark the restored revision compacted\n" +
   "  --debug                         Log state changes\n" +
   "  --version                       Print etcd compatibility version\n" +
-  "  --help                          Show this help\n";
+  "  -h, --help                      Show this help\n\n" +
+  `Example:\n  ${cliName} serve --data-dir ./etcd-data\n`;
 
 function list(value: string): string[] {
   const result = value.split(",").map((part) => part.trim());

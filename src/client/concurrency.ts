@@ -241,19 +241,19 @@ export class Election extends Queue {
   /** Gives up the leadership, and the next candidate takes over. */
   resign(options?: CallOptions): Promise<void> { return this.unlock(options); }
 
+  /** Reads the entry of the current leader as text, JSON, schema output, or decoded bytes. */
+  leader<Format extends ValueFormat>(options: CallOptions & FormatOption<Format>): Promise<EntryOf<Format> | undefined>;
   /** Reads the entry of the current leader, whose value is the one passed to `campaign` or `proclaim`. */
   leader(options?: CallOptions): Promise<KeyValue | undefined>;
-  /** Reads the entry of the current leader as text, as JSON, or checked by a schema. */
-  leader<Format extends ValueFormat>(options: CallOptions & FormatOption<Format>): Promise<EntryOf<Format> | undefined>;
   async leader(options?: CallOptions): Promise<unknown> {
     const result = await this.client.range(this.prefix, { prefix: true, sortTarget: "CREATE", sortOrder: "ASCEND", limit: 1, ...options });
     return result.kvs[0];
   }
 
+  /** Yields the entry of each new leader as text, JSON, schema output, or decoded bytes. */
+  observe<Format extends ValueFormat>(options: CallOptions & FormatOption<Format>): AsyncGenerator<EntryOf<Format>>;
   /** Yields the entry of each new leader and each value it proclaims. */
   observe(options?: CallOptions): AsyncGenerator<KeyValue>;
-  /** Yields the entry of each new leader as text, as JSON, or checked by a schema. */
-  observe<Format extends ValueFormat>(options: CallOptions & FormatOption<Format>): AsyncGenerator<EntryOf<Format>>;
   async *observe(options: CallOptions & Partial<FormatOption<ValueFormat>> = {}): AsyncGenerator<unknown> {
     const format = options.as;
     checkFormat(format);

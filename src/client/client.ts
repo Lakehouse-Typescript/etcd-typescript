@@ -204,10 +204,10 @@ export class EtcdClient {
     return typeof key === "string" || key instanceof Uint8Array ? splitReadOptions(key, options) : { request: key, call: options ?? {} };
   }
 
+  /** Reads keys as text, and values as text, JSON, schema output, or decoded bytes. */
+  range<Format extends ValueFormat>(key: Key, options: RangeOptions & FormatOption<Format>): Promise<RangeResponse<EntryOf<Format>>>;
   /** Reads one key, or many with `prefix` or `rangeEnd`. The entries in `kvs` carry the value, revisions, and lease. */
   range(key: Key, options?: RangeOptions): Promise<RangeResponse>;
-  /** Reads keys as text, and values as text, as JSON, or checked by a schema. */
-  range<Format extends ValueFormat>(key: Key, options: RangeOptions & FormatOption<Format>): Promise<RangeResponse<EntryOf<Format>>>;
   /** @deprecated Pass the key and one options object: `range("/app/", { prefix: true, limit: 10 })`. */
   range(request: RangeRequest, options?: CallOptions): Promise<RangeResponse>;
   async range(key: Key | RangeRequest, options?: RangeOptions & Partial<FormatOption<ValueFormat>>): Promise<RangeResponse<unknown>> {
@@ -220,19 +220,19 @@ export class EtcdClient {
       : await Promise.all(response.kvs.map((kv) => decodeEntry(kv, format))) };
   }
 
+  /** Reads a value as text, JSON, schema output, or decoded bytes. The result is undefined when the key does not exist. */
+  get<Format extends ValueFormat>(key: Key, options: GetOptions & FormatOption<Format>): Promise<ValueOf<Format> | undefined>;
   /** Reads the value of a key. The result is undefined when the key does not exist. */
   get(key: Key, options?: GetOptions): Promise<Buffer | undefined>;
-  /** Reads a value as text, as JSON, or checked by a schema. The result is undefined when the key does not exist. */
-  get<Format extends ValueFormat>(key: Key, options: GetOptions & FormatOption<Format>): Promise<ValueOf<Format> | undefined>;
   async get(key: Key, options?: GetOptions): Promise<unknown> {
     return (await this.range(key, options)).kvs[0]?.value;
   }
 
-  /** Reads every key that starts with `key`. An empty key reads all keys. */
-  getPrefix(key: Key, options?: Omit<RangeOptions, "prefix" | "rangeEnd">): Promise<RangeResponse>;
-  /** Reads every key that starts with `key` as text, with values as text, as JSON, or checked by a schema. */
+  /** Reads every key that starts with `key` as text, with values as text, JSON, schema output, or decoded bytes. */
   getPrefix<Format extends ValueFormat>(key: Key,
     options: Omit<RangeOptions, "prefix" | "rangeEnd"> & FormatOption<Format>): Promise<RangeResponse<EntryOf<Format>>>;
+  /** Reads every key that starts with `key`. An empty key reads all keys. */
+  getPrefix(key: Key, options?: Omit<RangeOptions, "prefix" | "rangeEnd">): Promise<RangeResponse>;
   /** @deprecated Use one options object: `getPrefix(key, { keysOnly: true, signal })`. */
   getPrefix(key: Key, request: Omit<RangeRequest, "key" | "range_end"> | undefined, options?: CallOptions): Promise<RangeResponse>;
   getPrefix(key: Key, options?: object, call?: CallOptions): Promise<RangeResponse<unknown>> {
@@ -341,10 +341,10 @@ export class EtcdClient {
     return { ...result, leases: result.leases ?? [] };
   }
 
+  /** Yields changes with keys as text, and values as text, JSON, schema output, or decoded bytes. A value that does not fit ends the watch. */
+  watch<Format extends ValueFormat>(key: Key, options: WatchOptions & FormatOption<Format>): AsyncGenerator<WatchResponse<EventOf<Format>>>;
   /** Yields the changes of a key, or of many with `prefix` or `rangeEnd`, until the signal aborts. It reconnects on its own. */
   watch(key: Key, options?: WatchOptions): AsyncGenerator<WatchResponse>;
-  /** Yields changes with keys as text, and values as text, as JSON, or checked by a schema. A value that does not fit ends the watch. */
-  watch<Format extends ValueFormat>(key: Key, options: WatchOptions & FormatOption<Format>): AsyncGenerator<WatchResponse<EventOf<Format>>>;
   async *watch(key: Key, options: WatchOptions & Partial<FormatOption<ValueFormat>> = {}): AsyncGenerator<WatchResponse<unknown>> {
     const { as: format, ...rest } = options;
     const closed = this.transport.closeSignal;

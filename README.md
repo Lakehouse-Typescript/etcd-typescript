@@ -1,6 +1,6 @@
-# etcd TypeScript — Distributed key-value store and gRPC client
+# etcd TypeScript
 
-Run an etcd member in Node.js or connect to a cluster with the TypeScript client. Watch keys, coordinate writes with transactions and keep temporary entries alive with leases.
+Run an etcd key-value store in Node.js or use the TypeScript gRPC client with an existing cluster. Watch keys, coordinate writes with transactions and keep temporary entries alive with leases.
 
 Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
@@ -8,7 +8,7 @@ Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-
 
 ## Quick start
 
-Use Python and a C compiler to build the local server’s native file lock. For an existing cluster, install the package and [connect the client](#use-the-client).
+The local server needs Python and a C compiler to build its native file lock. If you already have a cluster, install the package and [point the client at your endpoints](#use-the-client).
 
 ~~~sh
 npm install etcd-typescript
@@ -16,7 +16,7 @@ npm install etcd-typescript
 
 ## Run a member
 
-Start a local member with a fresh data directory.
+Start a member with a fresh data directory. It listens on port `2379` for clients and `2380` for peers.
 
 ~~~sh
 npx etcd --data-dir ./data/default
@@ -24,10 +24,7 @@ npx etcd --data-dir ./data/default
 
 ## Use the client
 
-Keep the member running. Save the following as `message.mjs` and run
-`node message.mjs` twice. Both reads print `hello`. With a fresh data
-directory the transaction prints `true` on the first run and `false` on
-the second. The first run creates `/app/version` and the next finds it in place.
+Leave the member running and save this as `message.mjs` in the same project. The client writes and reads a message, then tries to create `/app/version` in a transaction.
 
 ~~~js
 import { EtcdClient, compare, op } from "etcd-typescript";
@@ -46,7 +43,9 @@ try {
 }
 ~~~
 
-The member listens for clients on port `2379` and peers on port `2380`. Press Ctrl+C to stop it.
+In a second terminal, run `node message.mjs` twice. Both runs print `hello`. With a fresh data directory, the first transaction creates `/app/version` and prints `true`. The next finds the key already in place and prints `false`.
+
+Press Ctrl+C in the server terminal to stop the member.
 
 ## Guides
 

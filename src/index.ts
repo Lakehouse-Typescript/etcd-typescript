@@ -2,7 +2,7 @@ export { EtcdClient, Transaction, CompactedError, bytes, compare, op } from "./c
 export type { CompareValue, Key, LeaseStatus, WatchOptions, WatchResponse } from "./client/client.js";
 export { Lease } from "./client/lease.js";
 export { InvalidValueError } from "./client/values.js";
-export type { EntryOf, EventOf, FormatOption, ValueFormat, ValueIssue, ValueOf, ValueSchema } from "./client/values.js";
+export type { EntryOf, EventOf, FormatOption, ValueDecoder, ValueFormat, ValueIssue, ValueOf, ValueSchema } from "./client/values.js";
 export { Session, Mutex, Election } from "./client/concurrency.js";
 export { AuthClient, ClusterClient, MaintenanceClient } from "./client/admin.js";
 export type { HeaderResponse, Member, MembersResponse, Permission, PermissionGrant, MaintenanceStatus, SnapshotChunk } from "./client/admin.js";

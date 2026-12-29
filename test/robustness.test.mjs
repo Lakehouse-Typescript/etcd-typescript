@@ -205,6 +205,51 @@ test("formats work with previous values, keys alone, and wrong options", { timeo
   await assert.rejects(client.range("json", { sortOrder: "SIDEWAYS" }), { code: "INVALID_ARGUMENT" });
 }));
 
+test("byte decoders read exact checkpoints and previous watch values", { timeout: 30000 }, () => withMember({}, async ({ client }) => {
+  const key = "/cursor/events";
+  const checkpoint = (value) => {
+    const data = Buffer.alloc(10, 0xff);
+    data.writeBigUInt64BE(value, 1);
+    return data.subarray(1, 9);
+  };
+  const first = 9007199254740993n, second = 18446744073709551615n;
+  const as = { async decode(bytes) { return bytes.readBigUInt64BE(); } };
+  await client.put(key, checkpoint(first));
+  assert.equal(await client.get(key, { as }), first);
+  assert.equal(await client.get("/missing", { as }), undefined);
+  const { header } = await client.put(key, checkpoint(second));
+  assert.equal((await client.getPrefix("/cursor/", { as })).kvs[0].value, second);
+  const { kvs } = await client.range(key, { as, keysOnly: true });
+  assert.deepEqual([kvs[0].key, kvs[0].value], [key, undefined]);
+  await client.delete(key);
+  const seen = [];
+  for await (const { events } of client.watch(key, { as, previous: true, startRevision: header.revision, timeoutMs: 5000 })) {
+    for (const event of events) seen.push([event.type, event.kv.value, event.prev_kv.value]);
+    if (seen.length >= 2) break;
+  }
+  assert.deepEqual(seen, [["PUT", second, first], ["DELETE", undefined, second]]);
+
+  await client.put(key, String(first));
+  assert.equal(await client.get(key, { as: { decode: (bytes) => BigInt(bytes.toString()) } }), first);
+  const schema = { "~standard": { version: 1, vendor: "test", validate: (n) => ({ value: typeof n }) },
+    decode() { throw new Error("expected schema validation"); } };
+  assert.equal(await client.get(key, { as: schema }), "number");
+  await assert.rejects(client.get(key, { as: { decode: true } }), TypeError);
+  const invalid = await client.put(key, "malformed-checkpoint");
+  const failure = { async decode(bytes) { throw new Error(bytes.toString()); } };
+  await assert.rejects(client.get(key, { as: failure }), (error) => {
+    assert.equal(error.code, "INVALID_VALUE");
+    assert.equal(error.key, key);
+    assert.equal(error.revision, invalid.header.revision);
+    assert.doesNotMatch(error.message, /malformed-checkpoint/);
+    return true;
+  });
+  const update = await client.put(key, checkpoint(second));
+  const watch = client.watch(key, { as: { decode: (bytes) => BigInt(bytes.toString()) },
+    startRevision: update.header.revision, previous: true, timeoutMs: 5000 });
+  await assert.rejects(watch.next(), { code: "INVALID_VALUE", key, revision: update.header.revision });
+}));
+
 test("the gateway names enum values, and a silent connection does not delay the end", { timeout: 30000 }, async () => {
   const member = await native();
   try {

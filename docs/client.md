@@ -42,6 +42,7 @@ Pass `as` to `get`, `range`, `getPrefix`, `watch`, `leader`, or `observe` to cho
 | `"text"` | `string` |
 | `"json"` | `unknown`, parsed |
 | a schema | the output type of the schema |
+| `{ decode: bytes => ... }` | the resolved result of a decoder that receives the stored `Buffer` |
 
 ~~~ts
 import { z } from "zod";
@@ -63,6 +64,31 @@ for await (const { events = [] } of client.watch("/jobs/", { prefix: true, as: J
 Use a Standard Schema from Zod, Valibot, ArkType or another compatible library. You can also pass a function that returns the checked value.
 
 JSON parsing and schema validation errors raise `InvalidValueError`. Its `code`, `key`, `revision` and `issues` describe the problem while keeping the stored value private. A watch delivers preceding changes before it ends with this error. To skip the value and later changes in the same transaction, resume with `startRevision: BigInt(error.revision) + 1n`.
+
+### Read an exact checkpoint
+
+Pass a decoder object to read the original bytes. For example, a producer can store
+an eight-byte unsigned cursor and a consumer can recover all 64 bits as a `bigint`.
+
+~~~ts
+import type { ValueDecoder } from "etcd-typescript";
+
+const cursor: ValueDecoder<bigint> = { decode: bytes => bytes.readBigUInt64BE() };
+const data = Buffer.alloc(8);
+data.writeBigUInt64BE(9007199254740993n);
+await client.put("/imports/events", data);
+const offset = await client.get("/imports/events", { as: cursor });
+console.log(offset); // 9007199254740993n
+~~~
+
+A decoder can also return a promise. Use `{ decode: bytes => deserialize(bytes) }`
+for BSON or supply your own JSON parser with `{ decode: bytes => parse(bytes.toString("utf8")) }`.
+A plain function passed as `as` continues to receive parsed JSON.
+
+Watches decode current and previous values. Delete events carry `undefined` for
+the current value. Key-only reads skip decoding. A thrown or rejected decoder
+raises `InvalidValueError` with code `INVALID_VALUE`, the key and the revision of the
+change. The error keeps the stored bytes and decoder message private.
 
 ## Options
 
