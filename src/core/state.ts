@@ -99,7 +99,7 @@ export class EtcdState {
         return this.mvcc.delete(command.request);
       case "txn":
         this.authorizeTxn(command.request, identity);
-        return this.mvcc.txn(command.request);
+        return this.mvcc.txn(command.request, "committed");
       case "compact":
         this.auth.requireAdmin(identity);
         return this.mvcc.compact(int64(command.revision));

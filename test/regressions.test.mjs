@@ -566,6 +566,62 @@ test("transaction validation checks all request shapes before nested write confl
   })] }));
 });
 
+test("sibling transactions cannot put and delete the same key in either order", async () => {
+  const put = op.txn({ success: [op.put("/app/a", "new")] });
+  const remove = op.txn({ success: [op.delete("/app/", { prefix: true })] });
+  const instance = await native();
+  try {
+    const { client } = instance;
+    const before = await client.put("/app/a", "original");
+    for (const success of [[put, remove], [remove, put]]) {
+      await assert.rejects(client.txn({ success }), { status: grpc.status.INVALID_ARGUMENT, message: /duplicate key/ });
+    }
+    const after = await client.range("/app/a");
+    assert.equal(after.header.revision, before.header.revision);
+    assert.equal(after.kvs[0].value.toString(), "original");
+  } finally { await instance.close(); }
+
+  const alternative = op.txn({ success: [put], failure: [remove] });
+  assert.doesNotThrow(() => validateTxn({ success: [alternative] }));
+  assert.doesNotThrow(() => validateTxn({ success: [put, op.txn({ success: [op.delete("/app/", { rangeEnd: "/app/a" })] })] }));
+  assert.throws(() => validateTxn({ failure: [put, op.txn({ failure: [op.txn({ success: [op.delete("/app/a")] })] })] }), /duplicate key/);
+  assert.throws(() => validateTxn({ success: [put, op.txn({ failure: [op.delete("/app/", { rangeEnd: b([0]) })] })] }), /duplicate key/);
+
+  // Older members could already have committed put-then-delete. Replay must still advance the revision.
+  const state = new EtcdState();
+  state.apply({ command: { kind: "txn", request: { success: [put, remove] } } });
+  assert.equal(state.mvcc.revision, 2n);
+  assert.equal(state.mvcc.keyCount, 0);
+});
+
+test("bounded sorted pages agree with a full stable sort across batches, ties and revisions", () => {
+  const store = new MvccStore();
+  const key = (i) => b([0x80, i >> 8, i & 255]);
+  for (let i = 0; i < 1031; i++) store.put({ key: key(i), value: b([i * 19 % 13]) });
+  const revision = store.revision;
+  for (let i = 0; i < 1031; i += 3) store.put({ key: key(i), value: b([i * 5 % 11]) });
+  for (let i = 0; i < 1031; i += 17) store.delete({ key: key(i) });
+  const base = { key: b([0x80]), range_end: b([0x81]) };
+  for (const sort_target of ["CREATE", "VERSION", "MOD", "VALUE"]) {
+    for (const sort_order of ["ASCEND", "DESCEND", "NONE"]) {
+      for (const options of [{}, { revision }, { min_mod_revision: 1024, keys_only: true }, { max_create_revision: 609 }]) {
+        const request = { ...base, sort_order, sort_target, ...options };
+        const full = store.range(request);
+        for (const limit of [2, 7, 64, 129, 513, 1031]) {
+          const page = store.range({ ...request, limit });
+          const prefix = sort_order === "NONE" && !options.min_mod_revision && !options.max_create_revision;
+          const end = prefix && store.range({ ...base, ...options, limit: limit + 2 }).kvs[limit + 1]?.key;
+          const candidates = end ? store.range({ ...request, range_end: end }) : full;
+          assert.deepEqual(page, { ...full, more: full.kvs.length > limit, kvs: candidates.kvs.slice(0, limit) });
+        }
+      }
+    }
+  }
+  const result = store.txn({ success: [op.put(key(0), b([0])), op.delete(key(1)), op.put(key(2), b([0])),
+    op.range(base.key, { prefix: true, limit: 2, sortTarget: "VALUE", sortOrder: "ASCEND" })] });
+  assert.deepEqual(result.responses.at(-1).response_range.kvs.map((kv) => kv.key), [key(0), key(2)]);
+});
+
 test("small sorted ranges preserve ordering, revision filters and staged writes", () => {
   const store = new MvccStore();
   for (const key of ["d", "c", "a", "b"]) store.put({ key: b(key), value: b(key === "d" ? "0" : key) });

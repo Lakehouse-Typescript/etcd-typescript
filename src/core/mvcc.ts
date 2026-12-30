@@ -99,11 +99,13 @@ function addPut(writes: Writes, key: Uint8Array): void {
   writes.puts.set(id, key);
 }
 
-export function validateTxn(request: TxnRequest, budget = Infinity): void {
+type TxnSource = "request" | "committed";
+
+export function validateTxn(request: TxnRequest, budget = Infinity, source: TxnSource = "request"): void {
   // etcd checks every operation before looking for overlapping writes. Each pass descends the tree once.
   validateOperations(request, budget);
-  validateWrites(request.success ?? []);
-  validateWrites(request.failure ?? []);
+  validateWrites(request.success ?? [], source);
+  validateWrites(request.failure ?? [], source);
 }
 
 function validateOperations(request: TxnRequest, budget: number): void {
@@ -126,7 +128,7 @@ function validateOperations(request: TxnRequest, budget: number): void {
   }
 }
 
-function validateWrites(operations: RequestOp[]): Writes {
+function validateWrites(operations: RequestOp[], source: TxnSource): Writes {
   const writes: Writes = { puts: new Map(), deletes: [] };
   for (const op of operations) {
     if (op.request_delete_range) {
@@ -136,8 +138,17 @@ function validateWrites(operations: RequestOp[]): Writes {
   }
   for (const op of operations) {
     if (!op.request_txn) continue;
-    const a = validateWrites(op.request_txn.success ?? []);
-    const b = validateWrites(op.request_txn.failure ?? []);
+    const a = validateWrites(op.request_txn.success ?? [], source);
+    const b = validateWrites(op.request_txn.failure ?? [], source);
+    // Check earlier siblings before merging this child's mutually exclusive branches.
+    // Older members could commit a put followed by a sibling delete. Preserve their log on replay.
+    if (source === "request" && (a.deletes.length || b.deletes.length)) {
+      for (const key of writes.puts.values()) {
+        if (a.deletes.some((d) => inRange(key, d.key, d.end)) || b.deletes.some((d) => inRange(key, d.key, d.end))) {
+          throw errors.duplicateKey();
+        }
+      }
+    }
     for (const key of a.puts.values()) addPut(writes, key);
     for (const [id, key] of b.puts) if (!a.puts.has(id)) addPut(writes, key);
     writes.deletes.push(...a.deletes, ...b.deletes);
@@ -175,10 +186,13 @@ function compareKv(cmp: Compare, kv: KeyValue | undefined): boolean {
 }
 
 function entryOrder(target: string, descending: boolean): (a: KeyValue, b: KeyValue) => number {
-  const field = target === "VERSION" ? "version" : target === "CREATE" ? "create_revision" : "mod_revision";
-  const compare = target === "VALUE" ? (a: KeyValue, b: KeyValue) => Buffer.compare(a.value, b.value)
-    : (a: KeyValue, b: KeyValue) => Number(a[field]) - Number(b[field]);
-  return descending ? (a, b) => -compare(a, b) : compare;
+  const direction = descending ? -1 : 1;
+  switch (target) {
+    case "VALUE": return (a, b) => direction * Buffer.compare(a.value, b.value);
+    case "CREATE": return (a, b) => direction * (Number(a.create_revision) - Number(b.create_revision));
+    case "VERSION": return (a, b) => direction * (Number(a.version) - Number(b.version));
+    default: return (a, b) => direction * (Number(a.mod_revision) - Number(b.mod_revision));
+  }
 }
 
 /** Reads and writes of one request. Writes stay here until the whole request has succeeded. */
@@ -212,6 +226,13 @@ class View {
 
   /** Merge only the pending puts into the ordered index. An explicit past revision ignores the transaction's writes. */
   private scan(start: string, stop: string | undefined, at: number, descending: boolean, visit: (kv: KeyValue) => boolean): void {
+    // Most range scans read the latest values without a transaction overlay.
+    if (!at && !this.staged.size) {
+      const read = (item: KeyItem) => !item.live || visit(item.versions[item.versions.length - 1]!.kv);
+      if (descending) this.index.scanReverse(start, stop, read);
+      else this.index.scan(start, stop, read);
+      return;
+    }
     const staged = !at && this.staged.size ? this.staged : undefined;
     const pending: Array<{ id: string; kv: KeyValue }> = [];
     if (staged) {
@@ -297,14 +318,26 @@ class View {
         const compare = entryOrder(target, order === "DESCEND");
         // With NONE, etcd takes the first limit + 1 keys before sorting unless revision filters apply.
         const prefixOnly = order === "NONE" && limit > 0 && !filtered;
+        // Sort in bounded batches. The cutoff can only improve, and scanning in key
+        // order means that a later tie always loses to the last retained entry.
+        const batch = limit > 1 && !prefixOnly ? Math.max(512, 2 * limit) : Infinity;
+        let cutoff: KeyValue | undefined;
         let matched = 0;
         this.scan(start, stop, at, false, (kv) => {
           count++;
           if (filtered && !matchesRevision(kv)) return true;
           matched++;
           // Locks and elections ask for one creation revision. Keep the first key on ties.
-          if (limit !== 1) kvs.push(kv);
-          else if (!kvs.length || compare(kv, kvs[0]!) < 0) kvs[0] = kv;
+          if (limit === 1) {
+            if (!kvs.length || compare(kv, kvs[0]!) < 0) kvs[0] = kv;
+          } else if (cutoff === undefined || compare(kv, cutoff) < 0) {
+            kvs.push(kv);
+            if (kvs.length === batch) {
+              kvs.sort(compare);
+              kvs.length = limit;
+              cutoff = kvs[limit - 1];
+            }
+          }
           return !prefixOnly || matched <= limit;
         });
         if (kvs.length > 1) kvs.sort(compare);
@@ -461,10 +494,10 @@ export class MvccStore {
 
   range(request: RangeRequest): RangeResponse { return this.request((view) => view.range(request)); }
 
-  txn(request: TxnRequest): TxnResponse {
+  txn(request: TxnRequest, source: TxnSource = "request"): TxnResponse {
     // The receiving server enforces its configured limit before proposing the transaction.
     // Applying a committed entry must produce the same result on every member.
-    validateTxn(request);
+    validateTxn(request, Infinity, source);
     return this.request((view) => {
       const plan = view.plan(request);
       view.check(plan);
