@@ -69,10 +69,14 @@
     "prepack": "npm run build -- --sourceMap false",
     "test:upstream:operations": "npm run build && node scripts/test-upstream.mjs operations",
     "test:upstream:upgrade": "npm run build && node scripts/test-upstream.mjs upgrade",
-    "test:previous": "npm run build && node scripts/test-previous.mjs"
+    "test:previous": "npm run build && node scripts/test-previous.mjs",
+    "lint": "node scripts/lint.mjs",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix"
   },
   "devDependencies": {
     "@types/node": ">=22.20.0",
+    "oxlint": ">=1.95.0",
     "protobufjs": ">=7.6.6",
     "typescript": ">=5.9.3"
   },
