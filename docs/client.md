@@ -38,7 +38,7 @@ Pass `as` to `get`, `range`, `getPrefix`, `watch`, `leader`, or `observe` to cho
 
 | `as` | Type of the value |
 | --- | --- |
-| not set | `Buffer`, and the key is a `Buffer` too |
+| Default | `Buffer`, and the key is a `Buffer` too |
 | `"text"` | `string` |
 | `"json"` | `unknown`, parsed |
 | a schema | the output type of the schema |
@@ -114,7 +114,7 @@ await client.delete("/jobs/", { prefix: true });
 | --- | --- |
 | `get` | `as`, `revision`, `serializable` |
 | `range`, `rangeStream` | `as` (`range` only), `prefix`, `rangeEnd`, `limit`, `sortTarget`, `sortOrder`, `keysOnly`, `countOnly`, `revision`, `serializable`, `minModRevision`, `maxModRevision`, `minCreateRevision`, `maxCreateRevision` |
-| `getPrefix` | as `range`, without `prefix` and `rangeEnd` |
+| `getPrefix` | `range` options, with `prefix` and `rangeEnd` managed automatically |
 | `put` | `lease`, `previous`, `ignoreValue`, `ignoreLease` |
 | `delete` | `prefix`, `rangeEnd`, `previous` |
 | `compact` | `physical` |
@@ -139,7 +139,7 @@ for await (const response of client.watch("/app/", {
 }
 ~~~
 
-Watches resume from the last delivered revision when an endpoint becomes unavailable. A compacted starting revision raises `CompactedError`, which includes the compacted revision. Abort the signal to stop one watch. Calling `client.close()` ends all watches on that client. A pending `next()` finishes with `done: true`.
+Watches resume from the last delivered revision after an endpoint disconnects. A compacted starting revision raises `CompactedError`, which includes the compacted revision. Abort the signal to stop one watch. Calling `client.close()` ends all watches on that client. A pending `next()` finishes with `done: true`.
 
 ~~~ts
 const session = await client.session(30);
@@ -222,7 +222,7 @@ try {
 | `code` | Meaning |
 | --- | --- |
 | `INVALID_ARGUMENT` | Wrong options, an empty key, or a wrong user name or password |
-| `UNAVAILABLE` | No endpoint could be reached, or the cluster has no leader |
+| `UNAVAILABLE` | All endpoints are unreachable, or the cluster is awaiting a leader |
 | `DEADLINE_EXCEEDED` | `timeoutMs` passed. A write may still have taken effect |
 | `CANCELLED` | The signal was aborted. `cause` holds its reason |
 | `NOT_FOUND` | The requested lease or member is absent. Check the ID against the current lease or member list |

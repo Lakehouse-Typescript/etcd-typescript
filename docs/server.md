@@ -104,7 +104,7 @@ The functions of `etcd-typescript/server` and `start()` throw an `EtcdServerErro
 | `DATA_DIR_IN_USE` | Another member is using the data directory |
 | `SERVER_CLOSED` | Start the member first, or create a new member after closing one |
 
-`waitForReady()` rejects with an `EtcdError` with the code `UNAVAILABLE` when the cluster has no leader within `requestTimeoutMs`. Errors of Node.js keep their own code, such as `EADDRINUSE` for a port that is taken.
+`waitForReady()` rejects with an `EtcdError` with the code `UNAVAILABLE` when the cluster is still awaiting a leader after `requestTimeoutMs`. Errors of Node.js keep their own code, such as `EADDRINUSE` for a port that is taken.
 
 ## Client access
 
@@ -160,7 +160,7 @@ The default simple token lasts 300 seconds. Set `--auth-token-ttl` to choose its
 
 `--bcrypt-cost` sets the password hashing cost. The default is 10. Values from 4 through 31 are supported, and other values use the default. The embedded option is `bcryptCost`.
 
-The optional native bcrypt package accelerates password verification. The portable implementation is used when the native package is unavailable.
+The optional native bcrypt package accelerates password verification. The portable implementation is used as the fallback for the native package.
 
 For signed tokens, configure each member with the same JWT signing method and key material.
 
@@ -247,7 +247,7 @@ The server accepts the v3.7 feature gates through `--feature-gates` or the embed
 
 `--backend-bbolt-freelist-type` selects `array` or `map` storage allocation. Set `--bootstrap-defrag-threshold-megabytes` to a positive value to reclaim that amount of free backend space at startup. The embedded options are `freelistType` and `bootstrapDefragThresholdMegabytes`.
 
-Node.js keeps memory for short-lived objects, which adds up under constant load. A smaller young generation lowers the memory of a member without a measurable cost in speed: with 20,000 keys under load it went from about 420 MB to 240 MB.
+Node.js keeps memory for short-lived objects, which adds up under constant load. A smaller young generation lowers the memory of a member at the same measured speed. With 20,000 keys under load, memory use fell from about 420 MB to 240 MB.
 
 ~~~sh
 NODE_OPTIONS=--max-semi-space-size=4 npx etcd --data-dir ./data/default
