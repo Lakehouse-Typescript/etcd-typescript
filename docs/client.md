@@ -1,5 +1,9 @@
 # Client API
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Keys and transactions](#keys-and-transactions) · [Text and JSON values](#text-and-json-values) · [Options](#options) · [Watches and leases](#watches-and-leases) · [Administration](#administration) · [Errors](#errors) · [Connections](#connections)
+
 ## Keys and transactions
 
 Keys and values accept strings or `Uint8Array`. Reads return buffers, or [text and JSON](#text-and-json-values) with the `as` option. Revisions, lease IDs, and other 64-bit values are returned as decimal strings; requests accept the same strings, bigint, or safe integers. Calculate with `BigInt(revision) + 1n`. TypeScript rejects `revision + 1`, which would append a digit.

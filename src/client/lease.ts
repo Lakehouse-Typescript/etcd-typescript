@@ -1,3 +1,4 @@
+import { leaseNow } from "../core/lease-clock.js";
 import type { Client } from "@grpc/grpc-js";
 import { setTimeout as delay } from "node:timers/promises";
 import { int64 } from "../core/bytes.js";
@@ -18,7 +19,7 @@ export class Lease {
     /** The seconds that etcd granted. Etcd raises a very short time, so this can be more than requested. */
     readonly ttl: Int64Text,
     /** When the lease was requested. Etcd cannot have started to count earlier. */
-    private readonly requested = Date.now(),
+    private readonly requested = leaseNow(),
   ) {
     this.ttlSeconds = int64(ttl);
   }
@@ -43,10 +44,10 @@ export class Lease {
     let deadline = this.requested + Number(ttl) * 1000, endpoint: Client | undefined;
     // Something else may have renewed a lease that looks expired here, so the first attempt asks in any case.
     for (let first = true; !signal.aborted; first = false) {
-      const remaining = deadline - Date.now(), third = Math.ceil(Number(ttl) * 1000 / 3);
+      const remaining = deadline - leaseNow(), third = Math.ceil(Number(ttl) * 1000 / 3);
       if (remaining <= 0 && !first) return;
       try {
-        const sent = Date.now();
+        const sent = leaseNow();
         endpoint = this.client.transport.endpoint;
         ttl = int64(await this.client.keepAliveOnce(this.id, {
           signal, timeoutMs: Math.max(1, remaining <= 0 ? third : Math.min(remaining, third)),
@@ -58,7 +59,7 @@ export class Lease {
         if (signal.aborted || this.client.transport.isClosed) return;
         // Whatever the reason was, another endpoint may still be able to save the lease.
         this.client.transport.rotate(endpoint);
-        try { await delay(Math.max(1, Math.min(500, deadline - Date.now())), undefined, { signal, ref: false }); } catch { return; }
+        try { await delay(Math.max(1, Math.min(500, deadline - leaseNow())), undefined, { signal, ref: false }); } catch { return; }
       }
     }
   }

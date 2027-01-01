@@ -44,3 +44,20 @@ test("checkpoints survive restart and renewal clears them", { timeout: 20000 }, 
     await instance.close();
   }
 });
+
+test("the leader measures lease time independently of wall clock corrections", { timeout: 15000 }, async () => {
+  const instance = await native();
+  const wallTime = Date.now;
+  try {
+    const lease = await instance.client.grantLease(60, "321");
+    for (const shift of [70000, -70000]) {
+      Date.now = () => wallTime() + shift;
+      const { TTL } = await instance.client.leaseTimeToLive(lease.id);
+      assert.ok(Number(TTL) > 45 && Number(TTL) <= 60, `remaining TTL ${TTL}`);
+      assert.equal(await instance.client.keepAliveOnce(lease.id), "60");
+    }
+  } finally {
+    Date.now = wallTime;
+    await instance.close();
+  }
+});

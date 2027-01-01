@@ -1,5 +1,7 @@
 # Compatibility
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 ## Protocol
 
 The gRPC services and message fields follow [etcd v3.7.0](https://github.com/etcd-io/etcd/tree/v3.7.0/api). The client can connect to upstream and TypeScript servers. The client listener also serves the v3 JSON gateway using protobuf JSON encoding, including base64 byte fields. TLS listeners support HTTP/2 for both gRPC and the gateway.

@@ -1,3 +1,4 @@
+import { leaseNow } from "../core/lease-clock.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { prefixEnd, int64 } from "../core/bytes.js";
 import { etcdError, EtcdError, RpcCode } from "../core/errors.js";
@@ -287,7 +288,7 @@ export class EtcdClient {
   grantLease(ttl: Int64, id: Int64 | undefined, options?: CallOptions): Promise<Lease>;
   async grantLease(ttl: Int64, options?: Int64 | CallOptions, legacyCall?: CallOptions): Promise<Lease> {
     const { id = "0", ...call } = namedOption<CallOptions & { id?: Int64 }>("id", options, legacyCall);
-    const requested = Date.now();
+    const requested = leaseNow();
     const response = await this.rpc<{ ID: Int64Text; TTL: Int64Text }>("Lease", "LeaseGrant", { TTL: ttl, ID: id }, call);
     return new Lease(this, response.ID, response.TTL, requested);
   }

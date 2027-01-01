@@ -1,3 +1,4 @@
+import { leaseNow } from "../core/lease-clock.js";
 import { EtcdError, RpcCode, EtcdServerError } from "../core/errors.js";
 import { EtcdState } from "../core/state.js";
 import { DEFAULT_BACKEND_QUOTA_BYTES } from "../core/quota.js";
@@ -563,7 +564,7 @@ export class Raft {
     this.scheduleCommit();
     this.expiryTimer = setInterval(() => {
       if (!this.isLeader || this.state.alarms().some((alarm) => alarm.alarm === "CORRUPT")) return;
-      const now = BigInt(Date.now());
+      const now = BigInt(leaseNow());
       for (const lease of this.state.leases.due(now)) {
         if (this.expiring.has(lease.id)) continue;
         const term = this.hard.term;
@@ -684,7 +685,7 @@ export class Raft {
       this.leaseCheckpoints.delete(id);
       return;
     }
-    this.leaseCheckpoints.set(id, Date.now() + this.leaseCheckpointInterval);
+    this.leaseCheckpoints.set(id, leaseNow() + this.leaseCheckpointInterval);
   }
 
   private checkLeaseCheckpoints(now: number): void {
@@ -704,7 +705,7 @@ export class Raft {
     this.checkpointingLeases = true;
     void this.propose({ kind: "checkpoint", id: "0", checkpoints }).catch(() => {
       if (this.isLeader && this.hard.term === term) {
-        for (const { id } of checkpoints) if (!this.leaseCheckpoints.has(id)) this.leaseCheckpoints.set(id, Date.now() + 250);
+        for (const { id } of checkpoints) if (!this.leaseCheckpoints.has(id)) this.leaseCheckpoints.set(id, leaseNow() + 250);
       }
     }).finally(() => { this.checkpointingLeases = false; });
   }
@@ -1087,8 +1088,10 @@ export class Raft {
       let error: Error | undefined;
       try {
         if (entry.value.kind === "command") {
-          value = this.state.apply(entry.value.entry);
           const command = entry.value.entry.command;
+          value = this.state.apply(command.kind === "leaseGrant"
+            ? { ...entry.value.entry, command: { ...command, now: String(leaseNow()) } }
+            : entry.value.entry);
           if (command.kind === "leaseGrant") this.scheduleLeaseCheckpoint(command.id);
           // The compaction removes entries from the file after it has finished in memory.
           if (command.kind === "compact") void this.state.mvcc.waitCompaction().then(() => this.scheduleCommit(), () => {});
@@ -1108,7 +1111,7 @@ export class Raft {
         }
         else if (entry.value.kind === "noop" && this.isLeader && entry.term === this.hard.term && this.promotedTerm !== entry.term) {
           this.promotedTerm = entry.term;
-          this.state.leases.promote(BigInt(Date.now()), BigInt(this.electionMin));
+          this.state.leases.promote(BigInt(leaseNow()), BigInt(this.electionMin));
           for (const id of this.state.leases.list()) this.scheduleLeaseCheckpoint(id);
         }
         else if (entry.value.kind === "confChange") {
@@ -1507,14 +1510,15 @@ export class Raft {
         return { index: await this.readIndex(), value: { revision: this.state.mvcc.revision.toString() } };
       }
       if (operation.entry.command.kind === "leaseRenew") {
-        const { id, now } = operation.entry.command;
+        const { id } = operation.entry.command;
         await this.prepareLeaseRenewal(id);
         if (this.expiring.has(id)) {
           if (this.state.auth.enabled) this.state.auth.requireIdentity(operation.entry.identity);
           this.state.authorizeLease(operation.entry.identity, BigInt(id), true);
           return { index: this.applied, value: "0" };
         }
-        const ttl = String(this.state.apply(operation.entry));
+        const now = leaseNow();
+        const ttl = String(this.state.apply({ ...operation.entry, command: { ...operation.entry.command, now: String(now) } }));
         return { index: this.applied, value: await this.finishLeaseRenewal(id, BigInt(now), ttl) };
       }
       return this.propose({ kind: "command", entry: operation.entry }, body);
@@ -1523,7 +1527,7 @@ export class Raft {
     if (operation.kind === "authenticate") return this.propose({ kind: "authenticate", name: operation.name, prefix: operation.prefix, id: "0" });
     if (operation.kind === "leaseTtl") {
       await this.linearizeLocal();
-      const ttl = this.state.leases.ttl(BigInt(operation.id), BigInt(Date.now()));
+      const ttl = this.state.leases.ttl(BigInt(operation.id), BigInt(leaseNow()));
       return { index: this.applied, value: { ttl: ttl.ttl.toString(), granted: ttl.granted.toString() } };
     }
     if (operation.kind === "transfer") {
@@ -1555,7 +1559,7 @@ export class Raft {
     if (!this.isLeader) throw new NotLeaderError(this.leader);
     await this.prepareLeaseRenewal(id);
     if (this.expiring.has(id)) return "0";
-    const now = BigInt(Date.now());
+    const now = BigInt(leaseNow());
     const ttl = this.state.leases.renew(BigInt(id), now).toString();
     return this.finishLeaseRenewal(id, now, ttl);
   }

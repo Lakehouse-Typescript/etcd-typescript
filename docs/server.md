@@ -1,5 +1,7 @@
 # Server operations
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 ## Configuration files
 
 Use `--config-file` to load server settings from YAML. The file supplies the server settings when selected. `ETCD_CONFIG_FILE` can also select the file.
@@ -213,7 +215,7 @@ The client listener serves the JSON gateway by default. Set `--enable-grpc-gatew
 
 Use `--listen-metrics-urls http://127.0.0.1:2381` to expose metrics and health checks on a separate listener. The embedded API accepts `listenMetricsUrls`.
 
-`--heartbeat-interval` and `--election-timeout` use milliseconds and default to 100 and 1000. Set the election timeout to at least five heartbeat intervals. The minimum lease TTL follows the election timing.
+`--heartbeat-interval` and `--election-timeout` use milliseconds and default to 100 and 1000. Set the election timeout to at least five heartbeat intervals. The minimum lease TTL follows the election timing. The leader measures elapsed lease time with a monotonic clock, so adjusting the system clock preserves the remaining lifetime of active leases.
 
 Set `--grpc-keepalive-interval` and `--grpc-keepalive-timeout` with duration values such as `2h` and `20s`. Use `--log-level`, `--log-format`, and `--log-outputs` to select the log detail, format, and destinations. The formats are `json` and `console`. Destinations may include `stdout`, `stderr`, or file paths.
 

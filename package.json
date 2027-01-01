@@ -55,6 +55,7 @@
     "etcd-typescript": "bin/etcd-ts.js"
   },
   "scripts": {
+    "cli": "node bin/etcd-ts.js",
     "install": "node scripts/install-native.mjs",
     "build:native": "node scripts/install-native.mjs --required",
     "build": "node scripts/compile-proto.mjs && tsc -p tsconfig.json",

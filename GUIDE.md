@@ -1,6 +1,6 @@
 # etcd clients, embedded servers and cluster operations
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Embed the server](#embed-the-server)
 - [Page a prefix at one revision](#page-a-prefix-at-one-revision)

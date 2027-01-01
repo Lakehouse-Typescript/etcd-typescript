@@ -8,7 +8,7 @@ Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-
 
 ## Quick start
 
-The local server needs Python and a C compiler to build its native file lock. If you already have a cluster, install the package and [point the client at your endpoints](#use-the-client).
+To [run a local member](#run-a-member), install Python and a C compiler for the native file lock. If you already have a cluster, install the package and [point the client at your endpoints](#use-the-client).
 
 ~~~sh
 npm install etcd-typescript
@@ -49,11 +49,22 @@ Press Ctrl+C in the server terminal to stop the member.
 
 ## Command line
 
-Use `npx etcd --help` for options and `npx etcd --version` to check the installed version.
+Run `npx etcd --help` to see available options. Run `npx etcd --version` to check the installed version.
 
 Use `--data-dir` to give each member its own storage. Check the listen and advertise options together so clients receive an address they can reach.
 
 ## Install from source
+
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `etcd`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
 
 From the repository root, install this checkout in a temporary project. The installed `etcd` command reports its compatibility version.
 
