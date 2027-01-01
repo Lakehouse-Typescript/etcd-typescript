@@ -127,7 +127,7 @@ export interface TxnRequest { compare?: Compare[]; success?: RequestOp[]; failur
 export interface TxnResponse { header: Header; succeeded: boolean; responses: ResponseOp[] }
 
 // Operations can also be added later through another reference to the same transaction, so the list stays open at the end.
-type ResponsesFor<Operations extends readonly RequestOp[]> =
+export type ResponsesFor<Operations extends readonly RequestOp[]> =
   [...{ [Index in keyof Operations]: ResponseFor<Operations[Index]> }, ...ResponseOp[]];
 
 /** The result of a transaction. `succeeded` tells which branch ran, and `responses` follow the operations of that branch. */

@@ -2,7 +2,7 @@
 
 Run an etcd key-value store in Node.js or use the TypeScript gRPC client with an existing cluster. Watch keys, coordinate writes with transactions and keep temporary entries alive with leases.
 
-Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`etcd-typescript` on npm](https://www.npmjs.com/package/etcd-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/etcd-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 <a id="install"></a>
 
@@ -52,6 +52,18 @@ Press Ctrl+C in the server terminal to stop the member.
 Use `npx etcd --help` for options and `npx etcd --version` to check the installed version.
 
 Use `--data-dir` to give each member its own storage. Check the listen and advertise options together so clients receive an address they can reach.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The installed `etcd` command reports its compatibility version.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/etcd" --version
+```
 
 ## Guides
 

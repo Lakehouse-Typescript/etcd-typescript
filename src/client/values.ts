@@ -1,6 +1,6 @@
 import type { Int64Text, KeyValue, WatchEvent } from "../core/messages.js";
 
-interface StandardSchema {
+export interface StandardSchema {
   readonly "~standard": {
     readonly version: 1;
     readonly vendor: string;
