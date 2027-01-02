@@ -3,23 +3,44 @@ import { setTimeout as delay } from "node:timers/promises";
 import { prefixEnd, int64 } from "../core/bytes.js";
 import { etcdError, EtcdError, RpcCode } from "../core/errors.js";
 import type {
-  Compare, CompareResult, CompareTarget, DeleteOp, DeleteRequest, DeleteResponse, Header, Int64, Int64Text, KeyValue, PutOp, PutRequest,
-  PutResponse, RangeOp, RangeRequest, RangeResponse, RequestOp, ResponseOp, TransactionResult, TxnOp, TxnRequest, TxnResponse, WatchEvent,
+  Compare,
+  DeleteRequest,
+  DeleteResponse,
+  Header,
+  Int64,
+  Int64Text,
+  KeyValue,
+  PutRequest,
+  PutResponse,
+  RangeRequest,
+  RangeResponse,
+  RequestOp,
+  ResponseOp,
+  TransactionResult,
+  TxnRequest,
+  TxnResponse,
+  WatchEvent,
 } from "../core/messages.js";
 import { method as rpcMethod, type ServiceName } from "../protocol/schema.js";
 import { GrpcTransport, serialize, type CallOptions, type ClientOptions } from "./transport.js";
 import { Lease } from "./lease.js";
 import { Election, Mutex, Session } from "./concurrency.js";
 import { AuthClient, ClusterClient, MaintenanceClient } from "./admin.js";
-import { namedOption, splitOptions, splitReadOptions, type DeleteOptions, type GetOptions, type OperationOptions, type PutOptions,
-  type RangeOptions } from "./options.js";
+import {
+  namedOption,
+  splitOptions,
+  splitReadOptions,
+  type DeleteOptions,
+  type GetOptions,
+  type PutOptions,
+  type RangeOptions,
+} from "./options.js";
 import { checkFormat, decodeEntry, decodeEvent, type EntryOf, type EventOf, type FormatOption,
   type ValueFormat, type ValueOf } from "./values.js";
-
-/** A key or value to send: text, which is sent as UTF-8, or bytes. */
-export type Key = string | Uint8Array;
-/** Copies text or bytes into a `Buffer`. */
-export function bytes(value: Key): Buffer { return typeof value === "string" ? Buffer.from(value) : Buffer.from(value); }
+import { CompactedError } from "./operations.js";
+import { type Key, bytes } from "./key.js";
+export { CompactedError, op, type CompareValue, compare } from "./operations.js";
+export { type Key, bytes } from "./key.js";
 
 /** Options for watching keys. */
 export interface WatchOptions extends CallOptions {
@@ -62,17 +83,6 @@ export interface WatchResponse<Event = WatchEvent> {
   fragment?: boolean;
   /** The changes, in the order in which they happened. Empty for a progress report. */
   events?: Event[];
-}
-
-/** A watch asked for changes that were compacted. Read the keys again and watch from the revision of that response. */
-export class CompactedError extends EtcdError {
-  constructor(
-    /** The compacted revision. Later revisions can still be read and watched. */
-    readonly revision: Int64Text,
-  ) {
-    super(RpcCode.OutOfRange, "etcdserver: mvcc: required revision has been compacted");
-    this.name = "CompactedError";
-  }
 }
 
 function normalizeKv(kv: KeyValue): KeyValue {
@@ -496,53 +506,4 @@ export class Transaction<Then extends readonly RequestOp[] = RequestOp[], Else e
     return this.client.txn({ compare: this.compares, success: this.success, failure: this.failure }, options) as
       Promise<TransactionResult<RequestOp[], RequestOp[]>> as Promise<TransactionResult<Then, Else>>;
   }
-}
-
-/** Operations for `Transaction.then` and `Transaction.else`. */
-export const op: {
-  /** Reads one key, or many with `prefix` or `rangeEnd`. */
-  range(key: Key, options?: OperationOptions<RangeOptions>): RangeOp;
-  /** @deprecated Use camelCase options: `op.range(key, { sortOrder: "DESCEND" })`. */
-  range(key: Key, options: Omit<RangeRequest, "key">): RangeOp;
-  /** Stores a value. */
-  put(key: Key, value: Key, options?: OperationOptions<PutOptions>): PutOp;
-  /** @deprecated Use camelCase options: `op.put(key, value, { previous: true })`. */
-  put(key: Key, value: Key, options: Omit<PutRequest, "key" | "value">): PutOp;
-  /** Deletes one key, or many with `prefix` or `rangeEnd`. */
-  delete(key: Key, options?: OperationOptions<DeleteOptions>): DeleteOp;
-  /** @deprecated Use camelCase options: `op.delete(key, { rangeEnd, previous: true })`. */
-  delete(key: Key, options: Omit<DeleteRequest, "key">): DeleteOp;
-  /** Runs a nested transaction. */
-  txn(request: TxnRequest): TxnOp;
-} = {
-  range: (key: Key, options?: object): RangeOp => ({ request_range: splitReadOptions(key, options).request }),
-  put: (key: Key, value: Key, options?: object): PutOp => ({ request_put: { ...splitOptions(key, options).request, value: bytes(value) } }),
-  delete: (key: Key, options?: object): DeleteOp => ({ request_delete_range: splitOptions(key, options).request }),
-  txn: (request) => ({ request_txn: request }),
-};
-
-/** The kind of value a comparison target takes: bytes for `VALUE`, a 64-bit integer for all others. */
-export type CompareValue<Target extends CompareTarget> = Target extends "VALUE" | 3 ? Key : Int64;
-
-/**
- * A condition for `Transaction.if`.
- * @param key The key to look at.
- * @param target What to compare: its `VALUE`, the revision of its last change (`MOD`) or creation (`CREATE`), its `VERSION`, or its `LEASE`. A missing key counts as 0.
- * @param result How the key compares to `value`.
- * @param value Text or bytes for `VALUE`, a 64-bit integer for the other targets.
- * @param options Applies the comparison to every key with the `prefix`, or from `key` up to `rangeEnd`.
- */
-export function compare<Target extends CompareTarget>(key: Key, target: Target, result: CompareResult,
-  value: NoInfer<CompareValue<Target>>, options?: { prefix?: boolean | undefined; rangeEnd?: Key | undefined }): Compare;
-/** @deprecated Use an options object: `compare(key, target, result, value, { rangeEnd })`. */
-export function compare<Target extends CompareTarget>(key: Key, target: Target, result: CompareResult,
-  value: NoInfer<CompareValue<Target>>, rangeEnd: Key): Compare;
-export function compare(key: Key, target: CompareTarget, result: CompareResult, value: Key | Int64,
-  options?: Key | { prefix?: boolean | undefined; rangeEnd?: Key | undefined }): Compare {
-  const field = target === "VALUE" || target === 3 ? "value" : target === "CREATE" || target === 1 ? "create_revision" :
-    target === "MOD" || target === 2 ? "mod_revision" : target === "LEASE" || target === 4 ? "lease" : "version";
-  const encoded = field === "value" ? bytes(value as Key) : value as Int64;
-  const range = typeof options === "string" || options instanceof Uint8Array ? { rangeEnd: options } : options;
-  return { ...splitReadOptions(key, range).request, ...(target === undefined ? {} : { target }), ...(result === undefined ? {} : { result }),
-    [field]: encoded };
 }

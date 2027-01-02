@@ -1,4 +1,4 @@
-# etcd TypeScript
+# etcd TypeScript - Distributed key-value store and gRPC client for Node.js
 
 Run an etcd key-value store in Node.js or use the TypeScript gRPC client with an existing cluster. Watch keys, coordinate writes with transactions and keep temporary entries alive with leases.
 

@@ -1,6 +1,6 @@
 import { prefixEnd } from "../core/bytes.js";
 import type { Int64, SortOrder, SortTarget } from "../core/messages.js";
-import { bytes, type Key } from "./client.js";
+import { bytes, type Key } from "./key.js";
 import { Lease } from "./lease.js";
 import type { CallOptions } from "./transport.js";
 
